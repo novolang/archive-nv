@@ -1,0 +1,535 @@
+// arcguard.nv — THE LOAD-BEARING INTERFACE: every destination path is
+// decided before a byte is written, by a function that performs
+// nothing.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// WHAT AN EXTRACTOR IS FOR.  Reading tar and zip is arithmetic that
+// tar-nv and zip-nv already do.  What archive-nv adds is the disk — and
+// the disk is where the whole CVE class lives: Zip Slip, tar traversal,
+// symlink escape.  So the decision "where does this member go, and does
+// it go anywhere at all" is pulled out of the write loop and made a
+// value:
+//
+//     judge(g, member) -> (ArcGuard, ArcVerdict)
+//
+// `[]` throughout.  The extractor calls it for every member and
+// constructs a path NO OTHER WAY, which is the property that matters:
+// a library with two path-building code paths has one of them wrong.
+// And because it performs nothing, the whole rule set is a test with a
+// table of malicious names and no disk anywhere near it.
+//
+// THE FOUR TEXTUAL RULES, which every extractor has and which are the
+// easy half:
+//
+//   1. An ABSOLUTE member name is refused.  `/etc/passwd` in a tar is
+//      legal tar and is never what the person unpacking it wanted.
+//      Windows drive letters and UNC paths count.
+//   2. A `..` SEGMENT is refused.  Not stripped — refused — because
+//      stripping turns `../../etc/passwd` into `etc/passwd` and writes
+//      a file the archive did not describe.
+//   3. A member that NORMALISES outside the root is refused, which
+//      catches `a/../../b` that rules 1 and 2 read as safe segment by
+//      segment.
+//   4. An EMPTY name, a `.` on its own, and a name with a NUL in it
+//      are refused.
+//
+// AND THE RULE THE TEXTUAL CHECKS CANNOT SEE, which is the half that
+// matters.  A member named `a/b` is safe by all four rules.  If an
+// EARLIER member of the same archive created `a` as a symbolic link to
+// `/etc`, then writing `a/b` writes `/etc/b` — and nothing about `a/b`
+// says so.  This is the real tar escape, and a stateless checker cannot
+// refuse it.
+//
+// So `ArcGuard` is a VALUE THAT REMEMBERS: which directories this
+// extraction created, and which members were links.  `judge` takes one
+// and answers a new one, and a member whose parent this extraction made
+// into a link is `ArcRefuse` with a reason naming the link.  That is
+// why this is a guard and not a predicate, and it is the single
+// decision the whole package is arranged around.
+//
+// A HARD LINK IS THE SAME PROBLEM WEARING A DIFFERENT HAT: a tar hard
+// link whose target is outside the root would give the extraction a
+// handle on a file it may not have.  Link targets are judged by the
+// same function as member names.
+//
+// SKIP AND REFUSE ARE DIFFERENT ANSWERS, and the policy chooses.
+// Refusing stops the extraction; skipping omits the member and carries
+// on.  A backup tool restoring a thousand files wants to skip the
+// device nodes and hear about them afterwards; a package manager
+// unpacking a dependency wants the first bad member to be fatal.  A
+// library that picked for them is a library one of them works around.
+
+use arcerr
+use arcmember
+
+// What may be extracted, and what stops the extraction.
+//
+// Every field is a decision an operator might make differently, which
+// is why there is a struct rather than a pile of boolean parameters.
+// `defaults()` is the safe set and `permissive()` is the other named
+// one; there is no third, because a policy assembled field by field is
+// a policy somebody can read.
+pub struct ArcPolicy
+    // Refuse rather than skip.  `true` stops at the first bad member;
+    // `false` omits it and carries on.  Default `true`.
+    refuse_on_bad_member: Bool
+    // Write symbolic links at all.  Default `false`: a link is the
+    // mechanism of the escape this module exists to prevent, and an
+    // extraction that does not create them cannot be escaped through
+    // one.  `true` still refuses a link whose target leaves the root.
+    allow_symlinks: Bool
+    // Write hard links at all.  Default `false`, for the same reason.
+    allow_hardlinks: Bool
+    // Restore the mode bits the archive carries.  Default `false`:
+    // an archive is somebody else's data and a setuid bit in it is not
+    // something to honour without being asked.
+    restore_modes: Bool
+    // Restore modification times.  Default `false`.
+    restore_times: Bool
+    // Overwrite a file that already exists at a member's destination.
+    // Default `false`, because an extraction that silently replaces a
+    // person's edited file is the surprise nobody forgives.
+    overwrite: Bool
+    // The largest a single member may be, in bytes.  `-1` for no
+    // limit.  Default 1 GiB.
+    max_member_bytes: Int
+    // The largest the members may sum to, in bytes.  `-1` for no
+    // limit.  Default 8 GiB.  This is the decompression-bomb budget,
+    // and it is a SUM rather than a per-member limit because the bomb
+    // that matters is ten thousand small files.
+    max_total_bytes: Int
+    // The largest number of members.  `-1` for no limit.  Default
+    // 100000.
+    max_members: Int
+    // The deepest a member's path may nest.  `-1` for no limit.
+    // Default 64.  A path a thousand components deep is not data, and
+    // some filesystems fail at it in ways that leave half a tree
+    // behind.
+    max_depth: Int
+    // The longest a single path component may be.  `-1` for no limit.
+    // Default 255, which is what most filesystems take.
+    max_component_bytes: Int
+
+// What `judge` decided about one member.
+//
+// Three answers and not two.  A caller that only had "yes" and "no"
+// would have to decide what "no" means at every call site; here the
+// policy decided once.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.verdict_name(ArcSkip("a device node", "dev/null")))
+// ```
+pub enum ArcVerdict
+    // Write it, at exactly this path.  The path is absolute and under
+    // the root, and it is the ONLY path the extractor may use for this
+    // member.
+    ArcWrite(path: Str)
+    // Do not write it; carry on.  The reason is a sentence for a
+    // report and the member is named as the archive spells it.
+    ArcSkip(reason: Str, member: Str)
+    // Do not write it; stop.  The reason is a sentence and the member
+    // is named as the archive spells it — not as it would have been
+    // written, because the whole point is that it was not.
+    ArcRefuse(reason: Str, member: Str)
+
+// What an extraction has created so far, and the root it may not leave.
+//
+// The state is what distinguishes this from a predicate.  `created` is
+// every directory this extraction made, and `links` is every member it
+// wrote as a symbolic or hard link — because a member whose PARENT is
+// one of those links is an escape that no amount of looking at its own
+// name can find.
+pub struct ArcGuard
+    // The extraction root, absolute, with no trailing separator.
+    // Every accepted path is under it.
+    root: Str
+    // What may be extracted.
+    policy: ArcPolicy
+    // Every directory path this extraction created, relative to the
+    // root.
+    created: [Str]
+    // Every member this extraction wrote as a link, relative to the
+    // root.  A member under one of these is refused.
+    links: [Str]
+    // How many members have been judged.
+    seen: Int
+    // How many bytes the accepted members sum to.
+    total_bytes: Int
+
+// The safe policy: refuse on a bad member, no links, no modes, no
+// times, no overwrite, and the four limits at their defaults.
+//
+// What an extraction of somebody else's archive should use, and what
+// `arcread.extract_file` uses when a caller does not say.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.defaults()
+//     println("${arcguard.max_members_of(p)}")
+// ```
+pub fn defaults() -> ArcPolicy []
+    todo("archive-nv.arcguard.defaults")
+
+// The permissive policy: links and modes and times restored, overwrite
+// on, limits off.
+//
+// For restoring a backup this machine made of its own files, which is
+// the one case where the archive is not somebody else's data.  Named
+// rather than assembled, so that a call site reading
+// `arcguard.permissive()` is a decision a reviewer can see.
+//
+// It still refuses an absolute member, a `..`, and a link whose target
+// leaves the root: those are not policy, they are what the root MEANS.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.permissive()
+//     println("${arcguard.max_members_of(p)}")
+// ```
+pub fn permissive() -> ArcPolicy []
+    todo("archive-nv.arcguard.permissive")
+
+// The policy with `refuse_on_bad_member` set.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.with_refuse(arcguard.defaults(), false)
+//     println("${arcguard.refuses(p)}")
+// ```
+pub fn with_refuse(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    todo("archive-nv.arcguard.with_refuse")
+
+// The policy with symbolic links allowed or not.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.with_symlinks(arcguard.defaults(), true)
+//     println("${arcguard.allows_symlinks(p)}")
+// ```
+pub fn with_symlinks(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    todo("archive-nv.arcguard.with_symlinks")
+
+// The policy with the mode bits restored or not.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.with_modes(arcguard.defaults(), true)
+//     println("${arcguard.restores_modes(p)}")
+// ```
+pub fn with_modes(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    todo("archive-nv.arcguard.with_modes")
+
+// The policy with overwrite allowed or not.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.with_overwrite(arcguard.defaults(), true)
+//     println("${arcguard.overwrites(p)}")
+// ```
+pub fn with_overwrite(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    todo("archive-nv.arcguard.with_overwrite")
+
+// The policy with the four size limits set.  `-1` turns one off.
+//
+// One function rather than four, because they are one decision: a
+// caller that raises the per-member limit and forgets the total has
+// raised nothing.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let p = arcguard.with_limits(arcguard.defaults(), 1048576, 10485760, 1000, 32)
+//     println("${arcguard.max_members_of(p)}")
+// ```
+pub fn with_limits(p: ArcPolicy, max_member: Int, max_total: Int, max_members: Int,
+                   max_depth: Int) -> ArcPolicy []
+    todo("archive-nv.arcguard.with_limits")
+
+// Whether the policy refuses rather than skips.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let strict = arcguard.refuses(arcguard.defaults())
+//     println("${strict}")
+// ```
+pub fn refuses(p: ArcPolicy) -> Bool []
+    todo("archive-nv.arcguard.refuses")
+
+// Whether the policy writes symbolic links.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let links = arcguard.allows_symlinks(arcguard.defaults())
+//     println("${links}")
+// ```
+pub fn allows_symlinks(p: ArcPolicy) -> Bool []
+    todo("archive-nv.arcguard.allows_symlinks")
+
+// Whether the policy restores mode bits.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let modes = arcguard.restores_modes(arcguard.defaults())
+//     println("${modes}")
+// ```
+pub fn restores_modes(p: ArcPolicy) -> Bool []
+    todo("archive-nv.arcguard.restores_modes")
+
+// Whether the policy overwrites an existing file.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let over = arcguard.overwrites(arcguard.defaults())
+//     println("${over}")
+// ```
+pub fn overwrites(p: ArcPolicy) -> Bool []
+    todo("archive-nv.arcguard.overwrites")
+
+// The policy's member ceiling, or `-1`.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.max_members_of(arcguard.defaults())}")
+// ```
+pub fn max_members_of(p: ArcPolicy) -> Int []
+    todo("archive-nv.arcguard.max_members_of")
+
+// The policy's total-byte budget, or `-1`.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.max_total_bytes_of(arcguard.defaults())}")
+// ```
+pub fn max_total_bytes_of(p: ArcPolicy) -> Int []
+    todo("archive-nv.arcguard.max_total_bytes_of")
+
+// A guard rooted at a path, with a policy.
+//
+// The root is NOT checked against a disk here — `[]` — so a test builds
+// one with any string it likes.  `arcread` checks that the root exists
+// before it starts, and answers `ArcRootUnusable` when it does not.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+//     println(arcguard.root_of(g))
+// ```
+pub fn guard(root: Str, p: ArcPolicy) -> ArcGuard []
+    todo("archive-nv.arcguard.guard")
+
+// The guard's root.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.root_of(arcguard.guard("/srv/unpack/", arcguard.defaults())))
+// ```
+pub fn root_of(g: ArcGuard) -> Str []
+    todo("archive-nv.arcguard.root_of")
+
+// The guard's policy.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+//     println("${arcguard.refuses(arcguard.policy_of(g))}")
+// ```
+pub fn policy_of(g: ArcGuard) -> ArcPolicy []
+    todo("archive-nv.arcguard.policy_of")
+
+// THE FUNCTION: what to do with one member, and the guard that
+// remembers it.
+//
+// `[]`.  The extractor calls this for every member and builds a
+// destination path no other way.  The new guard records what the
+// verdict implies — a directory created, a link written, a byte count
+// — so that the NEXT member is judged against what this one did.
+//
+// A member whose parent this extraction wrote as a link is
+// `ArcRefuse`, and that is the escape a stateless checker cannot see.
+//
+// ```novo
+// use arcguard
+// use arcmember
+//
+// fn main() [io]
+//     let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+//     let m = arcmember.file("../../etc/passwd", 12)
+//     let (g2, v) = arcguard.judge(g, m)
+//     println(arcguard.verdict_name(v))
+// ```
+pub fn judge(g: ArcGuard, m: arcmember.ArcMember) -> (ArcGuard, ArcVerdict) []
+    todo("archive-nv.arcguard.judge")
+
+// The same decision for a member NAME alone, with no guard and no
+// state.
+//
+// The four textual rules and nothing else.  Published because it is
+// what a caller validating a name before it has an archive wants, and
+// because a test of the textual half should not have to build a guard.
+// It CANNOT see the link escape, and its name says which half it is.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let ok = arcguard.name_is_safe("../../etc/passwd")
+//     println("${ok}")
+// ```
+pub fn name_is_safe(member: Str) -> Bool []
+    todo("archive-nv.arcguard.name_is_safe")
+
+// The path a member name would be written to under a root, or `""`
+// when the four textual rules refuse it.
+//
+// The path arithmetic on its own, for a caller that wants to show a
+// person where an archive would go before it goes there.  Like
+// `name_is_safe`, it cannot see the link escape.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.destination("/srv/unpack", "src/main.nv"))
+// ```
+pub fn destination(root: Str, member: Str) -> Str []
+    todo("archive-nv.arcguard.destination")
+
+// A member name with its separators normalised, its `.` segments
+// dropped, and its trailing separator removed — and NOTHING else.
+//
+// A `..` is left ALONE rather than resolved, because resolving it here
+// is exactly the mistake: `a/../../b` resolves to `../b`, which looks
+// like a name a later check would refuse, and `a/../b` resolves to
+// `b`, which is a file the archive did not describe.  The `..` is
+// refused by `judge`, not repaired.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.normalise("./src//main.nv"))
+// ```
+pub fn normalise(member: Str) -> Str []
+    todo("archive-nv.arcguard.normalise")
+
+// How deep a member name nests: `a/b/c` is 3.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.depth_of("src/main/deep.nv")}")
+// ```
+pub fn depth_of(member: Str) -> Int []
+    todo("archive-nv.arcguard.depth_of")
+
+// The name of a verdict: `write`, `skip`, `refuse`.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.verdict_name(ArcWrite("/srv/unpack/a")))
+// ```
+pub fn verdict_name(v: ArcVerdict) -> Str []
+    todo("archive-nv.arcguard.verdict_name")
+
+// The path a verdict names, or `""` when it names none.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.verdict_path(ArcWrite("/srv/unpack/a")))
+// ```
+pub fn verdict_path(v: ArcVerdict) -> Str []
+    todo("archive-nv.arcguard.verdict_path")
+
+// The reason a verdict gives, or `""` for `ArcWrite`.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println(arcguard.verdict_reason(ArcSkip("a device node", "dev/null")))
+// ```
+pub fn verdict_reason(v: ArcVerdict) -> Str []
+    todo("archive-nv.arcguard.verdict_reason")
+
+// The fault a refusing verdict would be reported as.
+//
+// So an extractor turning `ArcRefuse` into an error does not build the
+// message itself, and every refusal reads the same whichever call site
+// produced it.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     match arcguard.fault_of(ArcRefuse("escapes the root", "../x"))
+//         Some(f) => println(f.message())
+//         None    => println("nothing to report")
+// ```
+pub fn fault_of(v: ArcVerdict) -> ?arcerr.ArcFault []
+    todo("archive-nv.arcguard.fault_of")
+
+// How many members this guard has judged.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.seen(arcguard.guard("/srv/unpack", arcguard.defaults()))}")
+// ```
+pub fn seen(g: ArcGuard) -> Int []
+    todo("archive-nv.arcguard.seen")
+
+// How many bytes the accepted members sum to.
+//
+// The number `max_total_bytes` is checked against, published so a
+// caller can report how close an archive came.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+//     println("${arcguard.accepted_bytes(g)}")
+// ```
+pub fn accepted_bytes(g: ArcGuard) -> Int []
+    todo("archive-nv.arcguard.accepted_bytes")

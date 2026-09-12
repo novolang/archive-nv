@@ -1,0 +1,249 @@
+// arcwalk.nv — what goes into an archive, and in what order.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE ORDER IS SORTED, AND THAT IS A DECISION.  A directory listing
+// comes back in whatever order the filesystem feels like — inode order
+// on ext4, hash order on others, and a different order after a file is
+// deleted and rewritten.  An archive built from that order differs byte
+// for byte between two machines with identical trees, which means it
+// hashes differently, which means every downstream cache misses.
+//
+// So the walk sorts, by BYTE VALUE of the path and not by any locale's
+// collation, and `arcwrite` writes the members in the order this
+// answers.  Together with tar-nv's zero default mtime that is a
+// reproducible archive, which is worth having on purpose.
+//
+// THE WALK DOES NOT FOLLOW LINKS, and cannot today.  `std.fs` has no
+// way to ask whether a path is a symbolic link: `fs.is_file` answers
+// true for a link to a file and `fs.is_dir` answers true for a link to
+// a directory, so a walk written against today's standard library
+// FOLLOWS every link and a tree with a link to its own parent walks
+// until it runs out of depth.  `ArcWalkOptions.max_depth` is the bound
+// that stops that, and it is a bound rather than a fix.
+//
+// The interface is written as though the primitives existed —
+// `ArcSymlink` is a kind, `follow_symlinks` is an option — because the
+// signature is the design and changing it later would break every
+// consumer.  What is missing is `fs.is_symlink`, `fs.read_link`,
+// `fs.file_mode` and `fs.file_mtime`; the package's CHANGELOG records
+// it.
+//
+// `EXCLUDE` IS A PREDICATE THE CALLER SUPPLIES, as a named function.
+// Not a glob: glob-nv exists, a caller that wants globbing composes the
+// two, and a package that took a pattern string would be choosing a
+// syntax for everybody.  A named function rather than a lambda because
+// a lambda that becomes a value is refused at `@tier(embedded)` — and
+// because a named predicate is a thing a test can call on its own.
+
+use arcerr
+use arcmember
+
+// How a directory becomes a list of members.
+pub struct ArcWalkOptions
+    // Include entries whose name begins with a dot.  Default `true`:
+    // an archive of a source tree that silently dropped `.gitignore`
+    // is an archive that does not restore.
+    include_hidden: Bool
+    // Follow symbolic links, archiving what they point at rather than
+    // the link.  Default `false`.  See the module comment: today the
+    // standard library cannot tell a link from its target, so this
+    // option does not yet change anything and the bound below is what
+    // stops a cycle.
+    follow_symlinks: Bool
+    // How deep to descend.  `-1` for no limit; default 64.  With no
+    // way to see a link, this is what stops a link to a parent walking
+    // forever.
+    max_depth: Int
+    // The largest a single file may be, in bytes; `-1` for no limit.
+    max_file_bytes: Int
+    // The largest the files may sum to; `-1` for no limit.
+    max_total_bytes: Int
+    // The largest number of entries; `-1` for no limit.
+    max_entries: Int
+    // Emit a directory member for each directory, as tar does.
+    // Default `true`: without them an extraction cannot restore an
+    // empty directory, and an empty directory is sometimes the point.
+    include_directories: Bool
+
+// The defaults: hidden files in, links not followed, depth 64,
+// directories emitted, no size limits.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     println("${arcwalk.max_depth_of(arcwalk.walk_defaults())}")
+// ```
+pub fn walk_defaults() -> ArcWalkOptions []
+    todo("archive-nv.arcwalk.walk_defaults")
+
+// The options with hidden entries included or not.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     let o = arcwalk.with_hidden(arcwalk.walk_defaults(), false)
+//     println("${arcwalk.includes_hidden(o)}")
+// ```
+pub fn with_hidden(o: ArcWalkOptions, on: Bool) -> ArcWalkOptions []
+    todo("archive-nv.arcwalk.with_hidden")
+
+// The options with a depth limit.  `-1` turns it off.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     let o = arcwalk.with_max_depth(arcwalk.walk_defaults(), 8)
+//     println("${arcwalk.max_depth_of(o)}")
+// ```
+pub fn with_max_depth(o: ArcWalkOptions, depth: Int) -> ArcWalkOptions []
+    todo("archive-nv.arcwalk.with_max_depth")
+
+// The options with the three size limits set.  `-1` turns one off.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     let o = arcwalk.with_limits(arcwalk.walk_defaults(), 1048576, 104857600, 10000)
+//     println("${arcwalk.max_entries_of(o)}")
+// ```
+pub fn with_limits(o: ArcWalkOptions, max_file: Int, max_total: Int,
+                   max_entries: Int) -> ArcWalkOptions []
+    todo("archive-nv.arcwalk.with_limits")
+
+// Whether hidden entries are included.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     println("${arcwalk.includes_hidden(arcwalk.walk_defaults())}")
+// ```
+pub fn includes_hidden(o: ArcWalkOptions) -> Bool []
+    todo("archive-nv.arcwalk.includes_hidden")
+
+// The depth limit, or `-1`.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     println("${arcwalk.max_depth_of(arcwalk.walk_defaults())}")
+// ```
+pub fn max_depth_of(o: ArcWalkOptions) -> Int []
+    todo("archive-nv.arcwalk.max_depth_of")
+
+// The entry limit, or `-1`.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     println("${arcwalk.max_entries_of(arcwalk.walk_defaults())}")
+// ```
+pub fn max_entries_of(o: ArcWalkOptions) -> Int []
+    todo("archive-nv.arcwalk.max_entries_of")
+
+// Every member of a directory tree, sorted by the byte value of the
+// path.
+//
+// `[fs]`.  The names are RELATIVE to the root, with forward slashes,
+// which is what both containers carry — a Windows caller's backslashes
+// are converted here so the archive is portable.
+//
+// The order is the reproducibility guarantee: two machines with
+// identical trees produce identical member lists, and with tar-nv's
+// zero default mtime that is an archive that hashes the same on both.
+//
+// ```novo
+// use arcwalk
+// use arcmember
+//
+// fn main() [io, fs]
+//     match arcwalk.walk("src", arcwalk.walk_defaults())
+//         Err(f) => println(f.message())
+//         Ok(ms) =>
+//             for m in ms
+//                 println(arcmember.name_of(m))
+// ```
+pub fn walk(root: Str, o: ArcWalkOptions) -> Result<[arcmember.ArcMember], arcerr.ArcFault> [fs]
+    todo("archive-nv.arcwalk.walk")
+
+// Every member of a directory tree, with a caller's predicate deciding
+// what is left out.
+//
+// `[fs]`.  The predicate takes the RELATIVE name and answers `true` to
+// EXCLUDE it.  A directory excluded is not descended into, which is
+// what makes excluding `target/` cheap rather than a walk of it
+// followed by a filter.
+//
+// A NAMED function, not a lambda: a lambda that becomes a value is
+// refused at `@tier(embedded)`, and a named predicate is a thing a test
+// can call on its own.
+//
+// ```novo
+// use arcwalk
+//
+// fn is_build_output(name: Str) -> Bool
+//     name == "target" or name == "_novo"
+//
+// fn main() [io, fs]
+//     match arcwalk.walk_excluding(".", arcwalk.walk_defaults(), is_build_output)
+//         Ok(ms) => println("${ms.len()}")
+//         Err(f) => println(f.message())
+// ```
+pub fn walk_excluding(root: Str, o: ArcWalkOptions,
+                      exclude: fn(Str) -> Bool) -> Result<[arcmember.ArcMember], arcerr.ArcFault> [fs]
+    todo("archive-nv.arcwalk.walk_excluding")
+
+// The sorted order `walk` puts members in, applied to names a caller
+// already has.
+//
+// `[]`.  Published so the ordering rule is testable without a disk, and
+// so a caller assembling members from somewhere other than a directory
+// gets the same reproducibility.
+//
+// By BYTE VALUE: `Z` before `a`, and no locale anywhere near it.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     for n in arcwalk.sorted(["b", "A", "a"])
+//         println(n)
+// ```
+pub fn sorted(names: [Str]) -> [Str] []
+    todo("archive-nv.arcwalk.sorted")
+
+// The member name a path under a root becomes: relative, forward
+// slashes, no leading `./`.
+//
+// `[]`.  The one place a filesystem path becomes an archive name, so a
+// Windows build and a Linux build produce the same archive.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io]
+//     println(arcwalk.member_name("/srv/project", "/srv/project/src/main.nv"))
+// ```
+pub fn member_name(root: Str, path: Str) -> Str []
+    todo("archive-nv.arcwalk.member_name")
+
+// How many entries a walk would visit, without building the members.
+//
+// `[fs]`.  For a progress bar, and for a caller that wants to check a
+// limit before it commits to the walk.
+//
+// ```novo
+// use arcwalk
+//
+// fn main() [io, fs]
+//     println("${arcwalk.count_entries("src", arcwalk.walk_defaults())}")
+// ```
+pub fn count_entries(root: Str, o: ArcWalkOptions) -> Int [fs]
+    todo("archive-nv.arcwalk.count_entries")

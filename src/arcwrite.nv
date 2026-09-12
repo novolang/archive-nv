@@ -1,0 +1,367 @@
+// arcwrite.nv — creating an archive, from a directory or from members
+// a caller assembled.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE ARCHIVE IS REPRODUCIBLE BY DEFAULT, and that is three decisions
+// together rather than one:
+//
+//   - `arcwalk` sorts by byte value, so the member ORDER does not
+//     depend on a filesystem's whim;
+//   - times are NOT carried unless the caller asks, so a checkout made
+//     twice produces the same bytes;
+//   - modes are normalised to 0644 and 0755 unless the caller asks,
+//     because a umask is a property of the machine and not of the tree.
+//
+// Two machines with identical trees then produce archives that hash the
+// same, which is what makes a build cache work.  `ArcOptions.preserve`
+// turns all three off in one place, for the backup case where the
+// metadata IS the data.
+//
+// COMPRESSION IS AN OUTER LAYER FOR TAR AND A PER-ENTRY CHOICE FOR ZIP,
+// and the interface does not pretend otherwise: `create_file` takes an
+// `ArcFormat`, `arcfmt.format` refuses a zip with an outer codec, and
+// `ArcOptions.entry_codec` is the zip's own.
+//
+// THE STREAMING FORM IS THE POINT OF `write_to`.  A `.tar.gz` of a
+// forty-gigabyte tree uploaded to an object store never touches the
+// disk twice: `arcwalk` yields members, tar-nv's writer emits blocks,
+// flate-nv's deflater compresses them, and each chunk goes straight
+// into the caller's `Write[e]`.  Only a ZIP needs the whole thing
+// first, because its index is at the end and its entries' offsets are
+// not known until they are written — which the function says rather
+// than hides.
+
+use arcerr
+use arcfmt
+use arcmember
+use arcwalk
+
+// How an archive is written.
+pub struct ArcOptions
+    // The compression level, 0 to 9 in flate-nv's scale, mapped onto
+    // each codec's own.  `-1` is the codec's default.
+    level: Int
+    // Preserve the modes and times the source carries, rather than
+    // normalising them.  Default `false` — see the module comment on
+    // reproducibility.
+    preserve: Bool
+    // For a zip, the codec each ENTRY uses.  Ignored for a tar, whose
+    // compression is the outer layer named in the `ArcFormat`.
+    entry_codec: arcfmt.ArcCodec
+    // Store an entry uncompressed when compressing it would make it
+    // bigger.  Default `true`: a JPEG deflated is a JPEG plus five
+    // bytes.
+    store_incompressible: Bool
+    // A prefix prepended to every member name, with no separator
+    // doubling — the `--transform s,^,name/,` a release tarball wants
+    // so that unpacking it makes one directory rather than forty
+    // files.  `""` for none.
+    prefix: Str
+
+// The defaults: the codec's own level, no preservation, deflate for zip
+// entries, incompressible entries stored, no prefix.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println("${arcwrite.level_of(arcwrite.options())}")
+// ```
+pub fn options() -> ArcOptions []
+    todo("archive-nv.arcwrite.options")
+
+// The options with a compression level.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println("${arcwrite.level_of(arcwrite.with_level(arcwrite.options(), 9))}")
+// ```
+pub fn with_level(o: ArcOptions, level: Int) -> ArcOptions []
+    todo("archive-nv.arcwrite.with_level")
+
+// The options with modes and times preserved.
+//
+// One switch for both, because they are one decision: an archive that
+// kept the times and normalised the modes is reproducible in neither
+// direction and useful for nothing.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println("${arcwrite.preserves(arcwrite.with_preserve(arcwrite.options(), true))}")
+// ```
+pub fn with_preserve(o: ArcOptions, on: Bool) -> ArcOptions []
+    todo("archive-nv.arcwrite.with_preserve")
+
+// The options with a member-name prefix.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println(arcwrite.prefix_of(arcwrite.with_prefix(arcwrite.options(), "novo-0.8.9")))
+// ```
+pub fn with_prefix(o: ArcOptions, prefix: Str) -> ArcOptions []
+    todo("archive-nv.arcwrite.with_prefix")
+
+// The options with a zip's per-entry codec.
+//
+// ```novo
+// use arcwrite
+// use arcfmt
+//
+// fn main() [io]
+//     let o = arcwrite.with_entry_codec(arcwrite.options(), ArcStore)
+//     println(arcfmt.codec_name(arcwrite.entry_codec_of(o)))
+// ```
+pub fn with_entry_codec(o: ArcOptions, c: arcfmt.ArcCodec) -> ArcOptions []
+    todo("archive-nv.arcwrite.with_entry_codec")
+
+// The compression level, or `-1` for the codec's default.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println("${arcwrite.level_of(arcwrite.options())}")
+// ```
+pub fn level_of(o: ArcOptions) -> Int []
+    todo("archive-nv.arcwrite.level_of")
+
+// Whether modes and times are preserved.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println("${arcwrite.preserves(arcwrite.options())}")
+// ```
+pub fn preserves(o: ArcOptions) -> Bool []
+    todo("archive-nv.arcwrite.preserves")
+
+// The member-name prefix, or `""`.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     println(arcwrite.prefix_of(arcwrite.options()))
+// ```
+pub fn prefix_of(o: ArcOptions) -> Str []
+    todo("archive-nv.arcwrite.prefix_of")
+
+// A zip's per-entry codec.
+//
+// ```novo
+// use arcwrite
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.codec_name(arcwrite.entry_codec_of(arcwrite.options())))
+// ```
+pub fn entry_codec_of(o: ArcOptions) -> arcfmt.ArcCodec []
+    todo("archive-nv.arcwrite.entry_codec_of")
+
+// Archive a directory tree into a file.
+//
+// `[fs]`.  The format comes from the destination's extension when it
+// has one this package knows; `create_file_as` is the explicit form.
+// `ArcNoSuchFormat` when the name says nothing.
+//
+// ```novo
+// use arcwrite
+// use arcwalk
+//
+// fn main() [io, fs]
+//     match arcwrite.create_file("release.tar.gz", "src", arcwalk.walk_defaults(), arcwrite.options())
+//         Ok(n)  => println("${n}")
+//         Err(f) => println(f.message())
+// ```
+pub fn create_file(dest: Str, source_dir: Str, w: arcwalk.ArcWalkOptions,
+                   o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcwrite.create_file")
+
+// Archive a directory tree into a file, with the format named.
+//
+// `[fs]`.  For a caller writing to a path with no extension, or one
+// that wants `.bin` to be a `.tar.zst`.
+//
+// ```novo
+// use arcwrite
+// use arcwalk
+// use arcfmt
+//
+// fn main() [io, fs]
+//     match arcfmt.format(ArcTar, ArcZstd)
+//         Err(f) => println(f.message())
+//         Ok(fm) =>
+//             match arcwrite.create_file_as("out.bin", fm, "src", arcwalk.walk_defaults(), arcwrite.options())
+//                 Ok(n)  => println("${n}")
+//                 Err(f) => println(f.message())
+// ```
+pub fn create_file_as(dest: Str, f: arcfmt.ArcFormat, source_dir: Str, w: arcwalk.ArcWalkOptions,
+                      o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcwrite.create_file_as")
+
+// Archive members a caller assembled, into a file.
+//
+// `[fs]` — the data for each member is read from the path in
+// `sources`, paired with the member by index.  For a caller building an
+// archive that is not a directory tree: a release with files renamed,
+// a manifest generated in memory beside files on disk.
+//
+// ```novo
+// use arcwrite
+// use arcmember
+// use arcfmt
+//
+// fn main() [io, fs]
+//     match arcfmt.format(ArcZip, ArcStore)
+//         Err(f) => println(f.message())
+//         Ok(fm) =>
+//             let ms = [arcmember.file("README.md", 12)]
+//             match arcwrite.create_from_members("out.zip", fm, ms, ["docs/README.md"], arcwrite.options())
+//                 Ok(n)  => println("${n}")
+//                 Err(f) => println(f.message())
+// ```
+pub fn create_from_members(dest: Str, f: arcfmt.ArcFormat, members: [arcmember.ArcMember],
+                           sources: [Str], o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcwrite.create_from_members")
+
+// Build an archive of members whose data is already in memory.
+//
+// `[]` — no disk at all, and what every test in this package's writing
+// suite calls.  The bytes come back rather than going anywhere.
+//
+// ```novo
+// use arcwrite
+// use arcmember
+// use arcfmt
+// use std.bytes
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcStore)
+//         Err(f) => println(f.message())
+//         Ok(fm) =>
+//             let ms = [arcmember.file("a.txt", 5)]
+//             match arcwrite.build(fm, ms, [bytes.zeros(5)], arcwrite.options())
+//                 Ok(data) => println("${bytes.len(data)}")
+//                 Err(f)   => println(f.message())
+// ```
+pub fn build(f: arcfmt.ArcFormat, members: [arcmember.ArcMember], data: [Bytes],
+             o: ArcOptions) -> Result<Bytes, arcerr.ArcFault> []
+    todo("archive-nv.arcwrite.build")
+
+// Archive a directory tree into a caller's stream.
+//
+// `[e, fs]` — whatever the stream costs, plus the disk it reads from.
+// **THIS IS THE FUNCTION THAT UPLOADS A TREE WITHOUT A TEMPORARY
+// FILE**: `arcwalk` yields members, tar-nv's writer emits blocks, the
+// codec compresses them, and each chunk goes straight into the writer.
+// A forty-gigabyte tree is never on the disk twice.
+//
+// A ZIP IS BUILT WHOLE FIRST, because its central directory is at the
+// end and carries every entry's offset.  The function does it rather
+// than refusing, and says so here so a caller who cannot afford the
+// memory picks a tar.
+//
+// ```novo
+// use arcwrite
+// use arcwalk
+// use arcfmt
+// use std.fs
+//
+// fn pack(dest: Str, fm: ArcFormat, source_dir: Str) -> Result<Int, ArcFault> [io, fs]
+//     match File.open_write(dest)
+//         None    => Err(ArcDiskFailed(dest))
+//         Some(h) =>
+//             let out: File = h
+//             arcwrite.write_to(out, fm, source_dir, arcwalk.walk_defaults(), arcwrite.options())
+//
+// fn main() [io, fs]
+//     match arcfmt.format(ArcTar, ArcGzip)
+//         Err(f) => println(f.message())
+//         Ok(fm) =>
+//             match pack("out.tar.gz", fm, "src")
+//                 Ok(n)  => println("${n}")
+//                 Err(f) => println(f.message())
+// ```
+pub fn write_to<W: Write[e]>(dest: W, f: arcfmt.ArcFormat, source_dir: Str,
+                             w: arcwalk.ArcWalkOptions,
+                             o: ArcOptions) -> Result<Int, arcerr.ArcFault> [e, fs]
+    todo("archive-nv.arcwrite.write_to")
+
+// The member name a member would be written under, with the prefix
+// applied.
+//
+// `[]`.  Published so a caller can show what an archive will contain
+// before it builds one, and so the prefix rule is testable without a
+// disk.
+//
+// ```novo
+// use arcwrite
+//
+// fn main() [io]
+//     let o = arcwrite.with_prefix(arcwrite.options(), "novo-0.8.9")
+//     println(arcwrite.archived_name(o, "src/main.nv"))
+// ```
+pub fn archived_name(o: ArcOptions, member: Str) -> Str []
+    todo("archive-nv.arcwrite.archived_name")
+
+// The mode a member is written with under these options: its own when
+// `preserve` is set, else 0644 for a file and 0755 for a directory.
+//
+// `[]`.  The normalisation rule as a function, because "reproducible"
+// is a claim and this is where it is checked.
+//
+// ```novo
+// use arcwrite
+// use arcmember
+//
+// fn main() [io]
+//     let m = arcmember.with_mode(arcmember.file("a", 1), 511)
+//     println("${arcwrite.archived_mode(arcwrite.options(), m)}")
+// ```
+pub fn archived_mode(o: ArcOptions, m: arcmember.ArcMember) -> Int []
+    todo("archive-nv.arcwrite.archived_mode")
+
+// The modification time a member is written with: its own when
+// `preserve` is set, else 0.
+//
+// `[]`.  Zero rather than "now", which is what makes the archive
+// reproducible — and which is also what a `core` package with no clock
+// has to do anyway, so tar-nv and this agree by construction.
+//
+// ```novo
+// use arcwrite
+// use arcmember
+//
+// fn main() [io]
+//     let m = arcmember.with_mtime(arcmember.file("a", 1), 1469918176)
+//     println("${arcwrite.archived_mtime(arcwrite.options(), m)}")
+// ```
+pub fn archived_mtime(o: ArcOptions, m: arcmember.ArcMember) -> Int []
+    todo("archive-nv.arcwrite.archived_mtime")
+
+// True when a member's own bytes would be stored rather than
+// compressed under these options.
+//
+// The `store_incompressible` decision as a function a caller can ask
+// beforehand: a JPEG deflated is a JPEG plus five bytes, and a tool
+// reporting its own compression ratio wants to say why one entry did
+// not shrink.
+//
+// ```novo
+// use arcwrite
+// use arcmember
+//
+// fn main() [io]
+//     let m = arcmember.file("photo.jpg", 100000)
+//     println("${arcwrite.would_store(arcwrite.options(), m, 100005)}")
+// ```
+pub fn would_store(o: ArcOptions, m: arcmember.ArcMember, compressed_size: Int) -> Bool []
+    todo("archive-nv.arcwrite.would_store")

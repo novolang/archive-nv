@@ -1,0 +1,255 @@
+// arcsurface_tests.nv — the readers, the builders and the two
+// stream-shaped entry points.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: archive-nv.<module>.<fn>`.
+//
+// A READER THAT NOBODY CALLS IS A READER NOBODY NOTICES IS WRONG.  The
+// three files beside this one assert the decisions; this one asserts
+// that every accessor answers what its own field holds, and that the
+// two effect-polymorphic functions can be called at all — which for a
+// generic function is a real question, because a caller that cannot pin
+// the type parameter cannot call it.
+
+use std.test
+use std.str
+use std.bytes
+use arcerr
+use arcfmt
+use arcguard
+use arclist
+use arcmember
+use arcread
+use arcwalk
+use arcwrite
+
+fn scratch_root() -> Str
+    "/tmp/novo-archive-nv-tests"
+
+// The stream-shaped call, written the way a caller has to write it: the
+// type parameter is pinned by a binding with a named type, because
+// nothing else in the call determines it.
+fn list_a_file(path: Str) -> Result<ArcListing, ArcFault> [io, fs]
+    match File.open_read(path)
+        None    => Err(ArcRootUnusable(path))
+        Some(h) =>
+            let src: File = h
+            arclist.list_from(src)
+
+fn unpack_a_file(path: Str, root: Str) -> Result<ArcReport, ArcFault> [io, fs]
+    match File.open_read(path)
+        None    => Err(ArcRootUnusable(path))
+        Some(h) =>
+            let src: File = h
+            arcread.extract_from(src, root, arcguard.defaults())
+
+fn pack_a_tree(dest: Str, source_dir: Str) -> Result<Int, ArcFault> [io, fs]
+    match arcfmt.format(ArcTar, ArcGzip)
+        Err(f) => Err(f)
+        Ok(fm) =>
+            match File.open_write(dest)
+                None    => Err(ArcDiskFailed(dest))
+                Some(h) =>
+                    let out: File = h
+                    arcwrite.write_to(out, fm, source_dir,
+                                      arcwalk.walk_defaults(), arcwrite.options())
+
+@test
+fn test_a_fault_names_what_it_is_about_and_whose_it_is() [io]
+    // A service reporting an upload back to the person who made it
+    // answers the archive faults; the others are its own problem, and
+    // a service that counted them together could not tell a bad request
+    // from a broken host.
+    test.case("the free-function message and the method agree")
+    let f = ArcTruncated("src/main.nv")
+    test.assert(arcerr.fault_message(f) == f.message())
+
+    test.case("and it names the member")
+    test.assert(str.contains(arcerr.fault_message(f), "src/main.nv"))
+
+    test.case("member_of pulls it back out")
+    test.assert(arcerr.member_of(f) == "src/main.nv")
+
+    test.case("a fault about the archive as a whole names no member")
+    test.assert(arcerr.member_of(ArcNotAnArchive(0)) == "")
+
+    test.case("a refusal is the caller's policy, not the archive's fault")
+    let refused = ArcMemberRefused("../x", "escapes the root")
+    test.assert(arcerr.is_policy_fault(refused))
+    test.assert(arcerr.is_archive_fault(refused) == false)
+    test.assert(arcerr.is_disk_fault(refused) == false)
+
+    test.case("a limit is a policy fault too — an operator can change their mind about it")
+    test.assert(arcerr.is_policy_fault(ArcLimitExceeded("max_members", 100, 9000)))
+
+    test.case("an unavailable codec is the archive's, because nothing here can be changed")
+    test.assert(arcerr.is_archive_fault(ArcCodecUnavailable(ArcBrotli)))
+
+@test
+fn test_the_policy_builders_each_change_one_thing() [io]
+    let d = arcguard.defaults()
+
+    test.case("modes off by default, on when asked")
+    test.assert(arcguard.restores_modes(arcguard.with_modes(d, true)))
+
+    test.case("and asking for modes does not turn on links")
+    test.assert(arcguard.allows_symlinks(arcguard.with_modes(d, true)) == false)
+
+    test.case("overwrite off by default, on when asked")
+    test.assert(arcguard.overwrites(arcguard.with_overwrite(d, true)))
+
+    test.case("the total budget is published as a number")
+    test.assert(arcguard.max_total_bytes_of(d) > 0)
+
+    test.case("and turning it off is -1")
+    let off = arcguard.with_limits(d, 0 - 1, 0 - 1, 0 - 1, 0 - 1)
+    test.assert(arcguard.max_total_bytes_of(off) == 0 - 1)
+
+    test.case("a guard carries the policy it was made with")
+    let g = arcguard.guard("/srv/unpack", arcguard.with_overwrite(d, true))
+    test.assert(arcguard.overwrites(arcguard.policy_of(g)))
+
+@test
+fn test_a_members_link_target_and_raw_kind() [io]
+    test.case("a link carries its target")
+    test.assert(arcmember.link_target_of(arcmember.symlink("latest", "v2")) == "v2")
+
+    test.case("a file carries none")
+    test.assert(arcmember.link_target_of(arcmember.file("a", 1)) == "")
+
+    test.case("a member built here has no container type byte yet")
+    test.assert(arcmember.raw_kind_of(arcmember.file("a", 1)) == 0 - 1)
+
+@test
+fn test_a_tar_entry_becomes_a_member() [io]
+    // The mapping tar-nv's reader feeds: its kind byte becomes an
+    // ArcKind and its long-name and pax forms are already resolved,
+    // which is why archive-nv carries none of that logic.
+    match tarread.list(bytes.zeros(0))
+        Ok(es) =>
+            test.case("an empty archive maps to no members")
+            test.assert(es.len() == 0)
+            for e in es
+                test.assert(arcmember.name_of(arcmember.of_tar_entry(e)) != "")
+        Err(_) =>
+            test.case("an empty buffer is not a tar, which is the honest answer")
+            test.assert(true)
+
+    test.case("and a member built from a header keeps its name")
+    let e = arcmember.to_tar_header(arcmember.file("src/main.nv", 1024))
+    match tarheader.emit(e, PaxFormat)
+        Ok(block) => test.assert(bytes.len(block) == 512)
+        Err(_)    => test.assert(false)
+
+@test
+fn test_the_listing_readers() [io, fs]
+    // `list_file` and `list_from` are the same listing by two routes,
+    // and the readers must answer the same thing about either.
+    test.case("a file that is not there is a fault and not an empty listing")
+    match arclist.list_file("/nonexistent/archive.tar")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and the stream route agrees")
+    match list_a_file("/nonexistent/archive.tar")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a listing knows its own format, its sizes and its members by name")
+    match arclist.list_bytes(bytes.zeros(0))
+        Err(_) => test.assert(true)
+        Ok(l)  =>
+            test.assert(arcfmt.format_name(arclist.format_of(l)) != "")
+            test.assert(arclist.archive_size(l) == 0)
+            test.assert(arclist.total_size(l) == 0)
+            match arclist.member_named(l, "nothing")
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+
+@test
+fn test_the_report_readers() [io, fs]
+    // A report that said "it worked" would be lying about an extraction
+    // that dropped eleven members, so every number is readable.
+    test.case("an extraction of something missing never produces a report")
+    match arcread.extract_file("/nonexistent/archive.tar", scratch_root())
+        Err(_) => test.assert(true)
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == arcread.written(r).len())
+            test.assert(arcread.skipped_count(r) == arcread.skipped(r).len())
+            test.assert(arcread.bytes_written(r) >= 0)
+            test.assert(arcread.stopped_early(r) == false)
+
+    test.case("and the stream route refuses the same way")
+    match unpack_a_file("/nonexistent/archive.tar", scratch_root())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_reading_one_member_off_a_disk() [io, fs]
+    // What a package manager reading a manifest out of a .tar.gz wants:
+    // the archive is read and nothing is written.
+    test.case("a missing archive is a fault")
+    match arcread.read_member("/nonexistent/archive.tar", "novo.toml")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_write_options_each_change_one_thing() [io]
+    let o = arcwrite.options()
+
+    test.case("the default level is the codec's own")
+    test.assert(arcwrite.level_of(o) == 0 - 1)
+
+    test.case("and a level set is a level read back")
+    test.assert(arcwrite.level_of(arcwrite.with_level(o, 9)) == 9)
+
+    test.case("preserve is off by default")
+    test.assert(arcwrite.preserves(o) == false)
+
+    test.case("the prefix is empty by default")
+    test.assert(arcwrite.prefix_of(o) == "")
+
+    test.case("a zip's entry codec defaults to something available")
+    test.assert(arcfmt.codec_is_available(arcwrite.entry_codec_of(o)))
+
+    test.case("and it can be set to stored, for a zip of already-compressed files")
+    let stored = arcwrite.with_entry_codec(o, ArcStore)
+    test.assert(arcfmt.codec_name(arcwrite.entry_codec_of(stored)) == "store")
+
+@test
+fn test_the_walk_depth_bound_is_settable() [io]
+    // With nothing able to see a symbolic link, the bound is what stops
+    // a link to a parent walking forever.
+    let o = arcwalk.with_max_depth(arcwalk.walk_defaults(), 8)
+
+    test.case("set")
+    test.assert(arcwalk.max_depth_of(o) == 8)
+
+    test.case("and it can be turned off by a caller that knows its tree")
+    test.assert(arcwalk.max_depth_of(arcwalk.with_max_depth(o, 0 - 1)) == 0 - 1)
+
+@test
+fn test_building_an_archive_from_members_a_caller_assembled() [io, fs]
+    // For a release with files renamed, or a manifest generated in
+    // memory beside files on disk.
+    match arcfmt.format(ArcZip, ArcStore)
+        Err(_) => test.assert(false)
+        Ok(fm) =>
+            test.case("a source that is not there is a fault")
+            let ms = [arcmember.file("README.md", 12)]
+            match arcwrite.create_from_members("/nonexistent/out.zip", fm, ms,
+                                               ["/nonexistent/README.md"],
+                                               arcwrite.options())
+                Ok(_)  => test.assert(false)
+                Err(_) => test.assert(true)
+
+@test
+fn test_writing_a_tree_into_a_callers_stream() [io, fs]
+    // The function that uploads a tree without a temporary file.  What
+    // is asserted here is that it can be CALLED — a generic whose type
+    // parameter nothing determines cannot be — and that a missing tree
+    // is a fault rather than an empty archive.
+    test.case("a tree that is not there is a fault")
+    match pack_a_tree("/nonexistent/out.tar.gz", "/nonexistent/tree")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)

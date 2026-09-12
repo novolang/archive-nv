@@ -1,0 +1,65 @@
+[package]
+name        = "archive-nv"
+version     = "0.0.1"
+description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file.  Interface only — every body is a todo()."
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `host`, and `[fs]` is almost the whole of it.
+#
+# Nothing here opens a socket, reads the environment or consults a
+# clock.  `[fs]` is the disk — opening a file, walking a directory,
+# creating one, writing bytes.  The effect-polymorphic functions that
+# take a caller's stream carry `[e, fs]`: whatever the stream costs,
+# plus the disk they write to.  A caller handing an in-memory buffer
+# pays `[fs]` alone; one handing a socket pays `[net, fs]`, declared
+# where the socket's impl is.
+#
+# The whole of the safety logic — the traversal rules, the guard, the
+# limits, the format detection — is `[]`, in `arcguard` and `arcfmt`,
+# because a rule that decides whether a path may be written must be
+# testable against a table of malicious names with no disk anywhere
+# near it.
+layer       = "host"
+
+category    = "compression"
+
+tags        = ["archive", "tar", "zip", "extract", "zip-slip", "tarfile", "shutil", "gzip"]
+repository  = "https://github.com/novolang/archive-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.8.9"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Every destination path decided before a byte is written"
+
+[dependencies]
+# The two container formats.  archive-nv adds no format arithmetic of
+# its own: `arclist` and `arcread` drive tar-nv's event reader and
+# zip-nv's range reader, and `arcwrite` drives their writers.  The
+# README names every call.
+tar-nv   = "^0.0.2"
+zip-nv   = "^0.0.3"
+
+# The codecs, by registry range.  Each is `core` and each is optional
+# to a caller only in the sense that a caller may never open a file
+# that uses it — the dependency is unconditional, because a program
+# that cannot open a `.tar.zst` somebody sends it is a program that
+# fails at the worst moment.
+flate-nv = "^0.0.2"
+zstd-nv  = "^0.0.1"
+lz4-nv   = "^0.0.1"
+
+# NOT brotli-nv: it is staged but not on the registry (checked
+# 2026-09-12).  `ArcBrotli` is recognised by extension and by magic and
+# answered as `ArcCodecUnavailable` from the header, before a byte is
+# read — parquet-nv's answer for SNAPPY.  The dependency goes in the day
+# the package publishes; nothing else in the interface changes.

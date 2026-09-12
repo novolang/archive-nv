@@ -1,0 +1,372 @@
+// arcmember.nv — one description both containers map onto.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// WHY A NEUTRAL TYPE AT ALL.  tar-nv has `TarEntry` and `TarEntryKind`;
+// zip-nv has `ZipEntry` and a `ZipMethod`.  They describe the same
+// thing differently — tar has a kind byte and an octal mode, zip has an
+// external-attributes field whose meaning depends on which operating
+// system wrote it and whose directory marker is a trailing slash in the
+// NAME.  A caller that wanted to list an archive without caring which
+// container it was would otherwise write both.
+//
+// So `ArcMember` is the intersection PLUS what each container carries
+// that a person actually uses, and the mapping in both directions is
+// this package's job rather than a caller's.
+//
+// WHAT IS DELIBERATELY LOST.  The pax records tar can carry beyond
+// path, size, times and owner; zip's extra fields beyond Zip64 and the
+// Unix mode; every timestamp finer than a second.  A caller that needs
+// those uses tar-nv or zip-nv directly, which is why archive-nv depends
+// on them rather than hiding them.
+//
+// SIZES CAN BE UNKNOWN, AND THE TYPE SAYS SO.  A tar entry read from a
+// stream knows its size from its header, and a zip entry written with a
+// data descriptor does not know it until after the data.  `-1` is
+// "unknown" and is distinct from 0, because an extractor that treated
+// unknown as empty would write empty files.
+
+// What a member is.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.kind_name(ArcFile))
+// ```
+pub enum ArcKind
+    // An ordinary file.
+    ArcFile
+    // A directory.
+    ArcDirectory
+    // A symbolic link.  `link_target` is where it points.
+    ArcSymlink
+    // A hard link.  `link_target` is the member it links to, and it is
+    // judged by the same rules as a member name.
+    ArcHardlink
+    // Something this package will not write to a disk: a device node, a
+    // FIFO, a socket, a tar `contiguous` entry.  Named as one variant
+    // because the extractor's response to all of them is the same, and
+    // the tar type byte is kept in `raw_kind` for a caller that wants
+    // the detail.
+    ArcOther
+
+// One member of an archive.
+//
+// The name is as the ARCHIVE spells it — not normalised, not made
+// absolute, not judged.  `arcguard` is what turns it into a path, and
+// keeping the raw name here is what lets a report say what the archive
+// actually contained.
+pub struct ArcMember
+    // The member's name, exactly as the archive carries it.
+    name: Str
+    // What it is.
+    kind: ArcKind
+    // The uncompressed size in bytes, or `-1` when the container does
+    // not say until after the data.
+    size: Int
+    // The size on disk in the archive, or `-1` when unknown.  Equal to
+    // `size` for a stored entry, and the pair is what a compression
+    // ratio is computed from.
+    packed_size: Int
+    // The POSIX mode bits, or `-1` when the archive does not carry
+    // them — which a zip written by a Windows tool does not.
+    mode: Int
+    // Seconds since the Unix epoch, or `-1` when unknown.  Seconds,
+    // not milliseconds: tar's header is seconds and zip's DOS time is
+    // two-second granularity, so a finer field would be a promise
+    // neither format keeps.
+    mtime: Int
+    // Where a link points, or `""`.
+    link_target: Str
+    // The container's own type byte or method code, for a caller that
+    // wants the detail `ArcOther` folded away.  `-1` when there is
+    // none.
+    raw_kind: Int
+
+// The lower-case name of a kind: `file`, `directory`, `symlink`,
+// `hardlink`, `other`.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.kind_name(ArcSymlink))
+// ```
+pub fn kind_name(k: ArcKind) -> Str []
+    todo("archive-nv.arcmember.kind_name")
+
+// A file member with a name and a size.
+//
+// The constructor a test uses, and the one `arcwrite` builds from a
+// directory walk.  Mode, time and packed size are unknown.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.name_of(arcmember.file("src/main.nv", 1024)))
+// ```
+pub fn file(name: Str, size: Int) -> ArcMember []
+    todo("archive-nv.arcmember.file")
+
+// A directory member.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.name_of(arcmember.directory("src")))
+// ```
+pub fn directory(name: Str) -> ArcMember []
+    todo("archive-nv.arcmember.directory")
+
+// A symbolic-link member and where it points.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.link_target_of(arcmember.symlink("latest", "v2")))
+// ```
+pub fn symlink(name: Str, target: Str) -> ArcMember []
+    todo("archive-nv.arcmember.symlink")
+
+// A hard-link member and the member it links to.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.link_target_of(arcmember.hardlink("b", "a")))
+// ```
+pub fn hardlink(name: Str, target: Str) -> ArcMember []
+    todo("archive-nv.arcmember.hardlink")
+
+// The member with its mode bits set.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     let m = arcmember.with_mode(arcmember.file("a", 1), 420)
+//     println("${arcmember.mode_of(m)}")
+// ```
+pub fn with_mode(m: ArcMember, mode: Int) -> ArcMember []
+    todo("archive-nv.arcmember.with_mode")
+
+// The member with its modification time set, in seconds since the Unix
+// epoch.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     let m = arcmember.with_mtime(arcmember.file("a", 1), 1469918176)
+//     println("${arcmember.mtime_of(m)}")
+// ```
+pub fn with_mtime(m: ArcMember, unix_seconds: Int) -> ArcMember []
+    todo("archive-nv.arcmember.with_mtime")
+
+// The member's name, as the archive spells it.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.name_of(arcmember.file("src/main.nv", 1)))
+// ```
+pub fn name_of(m: ArcMember) -> Str []
+    todo("archive-nv.arcmember.name_of")
+
+// What the member is.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.kind_name(arcmember.kind_of(arcmember.directory("src"))))
+// ```
+pub fn kind_of(m: ArcMember) -> ArcKind []
+    todo("archive-nv.arcmember.kind_of")
+
+// The member's uncompressed size, or `-1` when unknown.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println("${arcmember.size_of(arcmember.file("a", 1024))}")
+// ```
+pub fn size_of(m: ArcMember) -> Int []
+    todo("archive-nv.arcmember.size_of")
+
+// The member's size in the archive, or `-1` when unknown.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println("${arcmember.packed_size_of(arcmember.file("a", 1024))}")
+// ```
+pub fn packed_size_of(m: ArcMember) -> Int []
+    todo("archive-nv.arcmember.packed_size_of")
+
+// The member's mode bits, or `-1` when the archive does not carry
+// them.
+//
+// A zip written by a Windows tool does not, which is why this is not a
+// plain `Int` with a default: an extractor restoring modes must be able
+// to tell "0644" from "the archive said nothing".
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println("${arcmember.mode_of(arcmember.file("a", 1))}")
+// ```
+pub fn mode_of(m: ArcMember) -> Int []
+    todo("archive-nv.arcmember.mode_of")
+
+// The member's modification time in seconds, or `-1`.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println("${arcmember.mtime_of(arcmember.file("a", 1))}")
+// ```
+pub fn mtime_of(m: ArcMember) -> Int []
+    todo("archive-nv.arcmember.mtime_of")
+
+// Where a link points, or `""`.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println(arcmember.link_target_of(arcmember.file("a", 1)))
+// ```
+pub fn link_target_of(m: ArcMember) -> Str []
+    todo("archive-nv.arcmember.link_target_of")
+
+// The container's own type byte or method code, or `-1`.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     println("${arcmember.raw_kind_of(arcmember.file("a", 1))}")
+// ```
+pub fn raw_kind_of(m: ArcMember) -> Int []
+    todo("archive-nv.arcmember.raw_kind_of")
+
+// True when the member carries data of its own.
+//
+// `false` for a directory and for both kinds of link.  What an
+// extractor branches on before it opens a destination file.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     let data = arcmember.has_data(arcmember.directory("src"))
+//     println("${data}")
+// ```
+pub fn has_data(m: ArcMember) -> Bool []
+    todo("archive-nv.arcmember.has_data")
+
+// True when this package will write the member to a disk at all.
+//
+// `false` for `ArcOther`.  An `ArcOther` member is `ArcUnwritableKind`
+// rather than silently dropped, because a backup that quietly lost a
+// device node is a backup that does not restore.
+//
+// ```novo
+// use arcmember
+//
+// fn main() [io]
+//     let writable = arcmember.is_writable(arcmember.file("a", 1))
+//     println("${writable}")
+// ```
+pub fn is_writable(m: ArcMember) -> Bool []
+    todo("archive-nv.arcmember.is_writable")
+
+// A member from tar-nv's own entry.
+//
+// The mapping in one direction: tar's kind byte becomes an `ArcKind`,
+// its octal mode becomes `mode`, its `mtime` is already seconds, and
+// its long-name and pax forms have already been resolved by tar-nv's
+// reader — which is why archive-nv does not carry that logic.
+//
+// ```novo
+// use arcmember
+// use tarread
+// use std.bytes
+//
+// fn main() [io]
+//     match tarread.list(bytes.zeros(0))
+//         Err(_) => println("not a tar")
+//         Ok(es) =>
+//             for e in es
+//                 println(arcmember.name_of(arcmember.of_tar_entry(e)))
+// ```
+pub fn of_tar_entry(e: TarEntry) -> ArcMember []
+    todo("archive-nv.arcmember.of_tar_entry")
+
+// A member from zip-nv's own entry.
+//
+// Zip's directory marker is a TRAILING SLASH in the name rather than a
+// kind field, and its Unix mode lives in the top sixteen bits of the
+// external-attributes field and only when the writer was a Unix tool —
+// `zipentry.unix_mode` answers `None` otherwise, and that `None`
+// becomes `-1` here.
+//
+// ```novo
+// use arcmember
+// use zipentry
+//
+// fn main() [io]
+//     let e = zipentry.stored_entry("src/main.nv", 1024, 0)
+//     println(arcmember.name_of(arcmember.of_zip_entry(e)))
+// ```
+pub fn of_zip_entry(e: ZipEntry) -> ArcMember []
+    todo("archive-nv.arcmember.of_zip_entry")
+
+// tar-nv's header for a member.
+//
+// The mapping in the other direction, for `arcwrite`.  A member with
+// `mode` of `-1` gets tar's own default; a member with `mtime` of `-1`
+// gets 0, which is what makes an archive reproducible — see tar-nv's
+// note on a `core` package having no clock.
+//
+// ```novo
+// use arcmember
+// use tarheader
+// use std.bytes
+//
+// fn main() [io]
+//     let h = arcmember.to_tar_header(arcmember.file("src/main.nv", 1024))
+//     match tarheader.emit(h, PaxFormat)
+//         Ok(block) => println("${bytes.len(block)}")
+//         Err(e)    => println(e.message())
+// ```
+pub fn to_tar_header(m: ArcMember) -> TarHeader []
+    todo("archive-nv.arcmember.to_tar_header")
+
+// zip-nv's entry for a member, with the CRC the caller computed.
+//
+// The CRC is an argument because zip's entry header carries it and
+// computing it means having read the data — which `arcwrite` has and
+// this function does not.
+//
+// ```novo
+// use arcmember
+// use zipentry
+//
+// fn main() [io]
+//     let e = arcmember.to_zip_entry(arcmember.file("src/main.nv", 1024), 0)
+//     println("${zipentry.is_directory(e)}")
+// ```
+pub fn to_zip_entry(m: ArcMember, crc32: Int) -> ZipEntry []
+    todo("archive-nv.arcmember.to_zip_entry")

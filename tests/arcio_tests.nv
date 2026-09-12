@@ -1,0 +1,350 @@
+// arcio_tests.nv — listing, extraction, creation and the walk.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: archive-nv.<module>.<fn>`.
+//
+// THE DISK APPEARS IN AS FEW ASSERTIONS AS POSSIBLE.  `list_bytes`,
+// `read_member_bytes` and `build` are `[]`, so most of what this file
+// checks — the member mapping, the reproducibility rules, the report —
+// runs with nothing on a filesystem.  What is left is the walk and the
+// extraction, and those work under one directory this file creates.
+
+use std.test
+use std.str
+use std.bytes
+use arcerr
+use arcfmt
+use arcguard
+use arclist
+use arcmember
+use arcread
+use arcwalk
+use arcwrite
+
+fn scratch_root() -> Str
+    "/tmp/novo-archive-nv-tests"
+
+fn is_build_output(name: Str) -> Bool
+    name == "target" or name == "_novo"
+
+@test
+fn test_a_member_carries_what_both_containers_agree_on() [io]
+    let m = arcmember.with_mtime(arcmember.with_mode(arcmember.file("src/main.nv", 1024), 420),
+                                 1469918176)
+
+    test.case("the name is as the archive spells it")
+    test.assert(arcmember.name_of(m) == "src/main.nv")
+
+    test.case("the size")
+    test.assert(arcmember.size_of(m) == 1024)
+
+    test.case("the mode")
+    test.assert(arcmember.mode_of(m) == 420)
+
+    test.case("the time, in seconds and not milliseconds")
+    test.assert(arcmember.mtime_of(m) == 1469918176)
+
+    test.case("a file carries data")
+    test.assert(arcmember.has_data(m))
+
+    test.case("a directory does not")
+    test.assert(arcmember.has_data(arcmember.directory("src")) == false)
+
+    test.case("nor does a link")
+    test.assert(arcmember.has_data(arcmember.symlink("latest", "v2")) == false)
+
+@test
+fn test_unknown_is_minus_one_and_not_zero() [io]
+    // An extractor that treated unknown as empty would write empty
+    // files, which is the failure a zip with a data descriptor produces.
+    let m = arcmember.file("a", 10)
+
+    test.case("a member with no mode says so")
+    test.assert(arcmember.mode_of(m) == 0 - 1)
+
+    test.case("a member with no time says so")
+    test.assert(arcmember.mtime_of(m) == 0 - 1)
+
+    test.case("and an unknown packed size is not zero")
+    test.assert(arcmember.packed_size_of(m) == 0 - 1)
+
+@test
+fn test_a_kind_this_package_will_not_write_is_visible() [io]
+    test.case("a file is writable")
+    test.assert(arcmember.is_writable(arcmember.file("a", 1)))
+
+    test.case("a directory is writable")
+    test.assert(arcmember.is_writable(arcmember.directory("a")))
+
+    test.case("and the kinds have names")
+    test.assert(arcmember.kind_name(ArcSymlink) == "symlink")
+    test.assert(arcmember.kind_name(ArcHardlink) == "hardlink")
+    test.assert(arcmember.kind_name(ArcOther) == "other")
+
+@test
+fn test_a_listing_of_something_that_is_not_an_archive_says_so() [io]
+    test.case("empty bytes are not an archive")
+    match arclist.list_bytes(bytes.zeros(0))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+
+    test.case("and neither are 512 zeros")
+    match arclist.list_bytes(bytes.zeros(512))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_listing_is_judged_by_the_same_function_the_extraction_uses() [io]
+    // A listing that said "this is fine" and an extraction that then
+    // refused a member would be two rules, and one of them would be
+    // wrong.
+    match arclist.list_bytes(bytes.zeros(0))
+        Ok(l)  =>
+            test.case("every member gets a verdict")
+            test.assert(arclist.judged(l, "/srv/unpack", arcguard.defaults()).len()
+                        == arclist.count(l))
+
+            test.case("and is_acceptable agrees with rejected being empty")
+            let clean = arclist.rejected(l, "/srv/unpack", arcguard.defaults()).len() == 0
+            test.assert(arclist.is_acceptable(l, "/srv/unpack", arcguard.defaults()) == clean)
+
+        Err(_) =>
+            test.case("an empty buffer is not an archive, which is the honest answer")
+            test.assert(true)
+
+@test
+fn test_listing_a_tar_costs_the_whole_stream_and_a_zip_does_not() [io]
+    // The cost said out loud, because a caller listing a four-gigabyte
+    // .tar.zst over a network is decompressing four gigabytes and
+    // nothing else in the API says so.
+    test.case("a zip is two reads")
+    match arcfmt.format(ArcZip, ArcStore)
+        Ok(f)  => test.assert(arclist.estimated_reads(f) == 2)
+        Err(_) => test.assert(false)
+
+    test.case("a tar is all of it")
+    match arcfmt.format(ArcTar, ArcZstd)
+        Ok(f)  => test.assert(arclist.estimated_reads(f) == 0 - 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_an_archive_built_in_memory_round_trips() [io]
+    match arcfmt.format(ArcTar, ArcStore)
+        Err(_) => test.assert(false)
+        Ok(fm) =>
+            let ms = [arcmember.file("a.txt", 5), arcmember.file("b.txt", 3)]
+            let data = [bytes.zeros(5), bytes.zeros(3)]
+            match arcwrite.build(fm, ms, data, arcwrite.options())
+                Err(_)      => test.assert(false)
+                Ok(archive) =>
+                    test.case("it lists as two members")
+                    match arclist.list_bytes(archive)
+                        Ok(l)  => test.assert(arclist.count(l) == 2)
+                        Err(_) => test.assert(false)
+
+                    test.case("and one member reads back at its own size")
+                    match arcread.read_member_bytes(archive, "a.txt")
+                        Ok(Some(d)) => test.assert(bytes.len(d) == 5)
+                        Ok(None)    => test.assert(false)
+                        Err(_)      => test.assert(false)
+
+                    test.case("a member that is not there is None and not an error")
+                    match arcread.read_member_bytes(archive, "nope.txt")
+                        Ok(None)    => test.assert(true)
+                        Ok(Some(_)) => test.assert(false)
+                        Err(_)      => test.assert(false)
+
+@test
+fn test_the_reproducibility_rules_are_functions() [io]
+    // "Reproducible" is a claim, and these are where it is checked.
+    let o = arcwrite.options()
+    let m = arcmember.with_mtime(arcmember.with_mode(arcmember.file("a", 1), 511), 1469918176)
+
+    test.case("a time is dropped by default, so a checkout made twice is the same bytes")
+    test.assert(arcwrite.archived_mtime(o, m) == 0)
+
+    test.case("a mode is normalised by default, because a umask is the machine's")
+    test.assert(arcwrite.archived_mode(o, m) == 420)
+
+    test.case("a directory normalises to 0755")
+    test.assert(arcwrite.archived_mode(o, arcmember.directory("d")) == 493)
+
+    let p = arcwrite.with_preserve(o, true)
+
+    test.case("preserve keeps the time")
+    test.assert(arcwrite.archived_mtime(p, m) == 1469918176)
+
+    test.case("and the mode")
+    test.assert(arcwrite.archived_mode(p, m) == 511)
+
+@test
+fn test_the_prefix_makes_one_directory_rather_than_forty_files() [io]
+    let o = arcwrite.with_prefix(arcwrite.options(), "novo-0.8.9")
+
+    test.case("the prefix is joined with one separator")
+    test.assert(arcwrite.archived_name(o, "src/main.nv") == "novo-0.8.9/src/main.nv")
+
+    test.case("a trailing separator on the prefix is not doubled")
+    let o2 = arcwrite.with_prefix(arcwrite.options(), "novo-0.8.9/")
+    test.assert(arcwrite.archived_name(o2, "src/main.nv") == "novo-0.8.9/src/main.nv")
+
+    test.case("no prefix changes nothing")
+    test.assert(arcwrite.archived_name(arcwrite.options(), "src/main.nv") == "src/main.nv")
+
+@test
+fn test_an_incompressible_entry_is_stored() [io]
+    // A JPEG deflated is a JPEG plus five bytes.
+    let m = arcmember.file("photo.jpg", 100000)
+
+    test.case("compressing it bigger means storing it")
+    test.assert(arcwrite.would_store(arcwrite.options(), m, 100005))
+
+    test.case("compressing it smaller means compressing it")
+    test.assert(arcwrite.would_store(arcwrite.options(), m, 40000) == false)
+
+@test
+fn test_the_walk_sorts_by_byte_value_and_not_by_a_locale() [io]
+    // A directory listing comes back in whatever order the filesystem
+    // feels like, and an archive built from that order differs between
+    // two machines with identical trees.
+    let sorted = arcwalk.sorted(["b", "A", "a", "B"])
+
+    test.case("upper case first, because it is what the bytes say")
+    test.assert(sorted[0] == "A")
+    test.assert(sorted[1] == "B")
+    test.assert(sorted[2] == "a")
+    test.assert(sorted[3] == "b")
+
+    test.case("and the same list twice is the same order")
+    test.assert(arcwalk.sorted(["b", "a"])[0] == arcwalk.sorted(["a", "b"])[0])
+
+@test
+fn test_a_filesystem_path_becomes_one_member_name_everywhere() [io]
+    // So a Windows build and a Linux build produce the same archive.
+    test.case("relative to the root, forward slashes")
+    test.assert(arcwalk.member_name("/srv/project", "/srv/project/src/main.nv")
+                == "src/main.nv")
+
+    test.case("a trailing separator on the root is not doubled")
+    test.assert(arcwalk.member_name("/srv/project/", "/srv/project/src/main.nv")
+                == "src/main.nv")
+
+    test.case("backslashes are converted")
+    test.assert(arcwalk.member_name("C:/project", "C:/project\\src\\main.nv")
+                == "src/main.nv")
+
+    test.case("the root itself is the empty name")
+    test.assert(arcwalk.member_name("/srv/project", "/srv/project") == "")
+
+@test
+fn test_the_walk_defaults() [io]
+    let o = arcwalk.walk_defaults()
+
+    test.case("hidden entries are included — a dropped .gitignore is an archive that does not restore")
+    test.assert(arcwalk.includes_hidden(o))
+
+    test.case("the depth is bounded, because nothing can see a symbolic link today")
+    test.assert(arcwalk.max_depth_of(o) == 64)
+
+    test.case("and there is no entry limit by default")
+    test.assert(arcwalk.max_entries_of(o) == 0 - 1)
+
+    test.case("hidden entries can be turned off")
+    test.assert(arcwalk.includes_hidden(arcwalk.with_hidden(o, false)) == false)
+
+@test
+fn test_a_report_says_what_it_did_rather_than_that_it_worked() [io, fs]
+    // "It worked" is not true of an extraction that dropped eleven
+    // members, and `tar -x` printing nothing is the interface nobody
+    // can audit.
+    test.case("a root that does not exist is refused before anything is read")
+    match arcread.extract_file("nonexistent.tar", "/nonexistent/root")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(arcerr.is_disk_fault(f))
+
+    test.case("and the fault names the path")
+    match arcread.extract_file("nonexistent.tar", "/nonexistent/root")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(str.contains(f.message(), "/nonexistent/root"))
+
+@test
+fn test_extraction_writes_only_where_the_guard_said() [io, fs]
+    let root = scratch_root()
+
+    test.case("an archive that is not an archive extracts nothing")
+    match arcread.extract_bytes(bytes.zeros(0), root, arcguard.defaults())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+
+    test.case("and a policy that refuses is the default")
+    match arcread.extract_file_with("nonexistent.tar", root, arcguard.defaults())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_walk_and_the_creation_over_a_real_directory() [io, fs]
+    // The two assertions in this file that need a tree.
+    test.case("walking a directory that does not exist is a fault, not an empty list")
+    match arcwalk.walk("/nonexistent/tree", arcwalk.walk_defaults())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(arcerr.is_disk_fault(f))
+
+    test.case("and excluding a directory does not descend into it")
+    match arcwalk.walk_excluding("/nonexistent/tree", arcwalk.walk_defaults(), is_build_output)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("counting entries of a missing tree is zero rather than a crash")
+    test.assert(arcwalk.count_entries("/nonexistent/tree", arcwalk.walk_defaults()) == 0)
+
+@test
+fn test_creating_an_archive_of_a_missing_tree_is_a_fault() [io, fs]
+    test.case("with the format from the name")
+    match arcwrite.create_file("out.tar.gz", "/nonexistent/tree",
+                               arcwalk.walk_defaults(), arcwrite.options())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a destination whose name says no format is ArcNoSuchFormat")
+    match arcwrite.create_file("out.bin", "/nonexistent/tree",
+                               arcwalk.walk_defaults(), arcwrite.options())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and with the format named it gets past the naming and fails on the tree")
+    match arcfmt.format(ArcTar, ArcZstd)
+        Err(_) => test.assert(false)
+        Ok(fm) =>
+            match arcwrite.create_file_as("out.bin", fm, "/nonexistent/tree",
+                                          arcwalk.walk_defaults(), arcwrite.options())
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(arcerr.is_disk_fault(f))
+
+@test
+fn test_a_report_renders_the_same_sentence_wherever_it_is_logged() [io, fs]
+    match arcread.extract_file("nonexistent.tar", scratch_root())
+        Ok(r)  => test.assert(str.contains(arcread.render_report(r), "written"))
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_members_source_container_does_not_change_what_it_is() [io]
+    // The mapping both ways, which is what lets a caller list an
+    // archive without caring which container it was.
+    test.case("a zip entry with no unix mode becomes a member with mode -1")
+    let ze = zipentry.stored_entry("src/main.nv", 1024, 0)
+    test.assert(arcmember.mode_of(arcmember.of_zip_entry(ze)) == 0 - 1)
+
+    test.case("and a zip directory is recognised by its trailing slash")
+    let zd = zipentry.stored_entry("src/", 0, 0)
+    test.assert(arcmember.kind_name(arcmember.kind_of(arcmember.of_zip_entry(zd)))
+                == "directory")
+
+    test.case("a member becomes a zip entry with the CRC the caller computed")
+    let back = arcmember.to_zip_entry(arcmember.file("src/main.nv", 1024), 305419896)
+    test.assert(zipentry.is_directory(back) == false)
+
+    test.case("and a member becomes a tar header a writer accepts")
+    match tarheader.emit(arcmember.to_tar_header(arcmember.file("src/main.nv", 1024)),
+                         PaxFormat)
+        Ok(block) => test.assert(bytes.len(block) == 512)
+        Err(_)    => test.assert(false)

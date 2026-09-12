@@ -1,0 +1,342 @@
+// arcfmt.nv — which container, which codec, and whether this build can
+// provide it.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// A FORMAT IS TWO INDEPENDENT FACTS, and conflating them is what makes
+// archive libraries confusing.  The CONTAINER says how members are laid
+// out — tar is a stream of headers and data, zip is an index at the end
+// pointing at entries.  The CODEC says what compressed the bytes.  They
+// combine, but not freely: tar compresses the WHOLE stream from the
+// outside, so `.tar.gz` is one gzip stream containing a tar; zip
+// compresses each entry SEPARATELY, so there is no such thing as a
+// gzipped zip and `ArcNoSuchFormat` says so by name.
+//
+// DETECTION IS BY MAGIC FIRST AND BY EXTENSION SECOND, and both are
+// published.  A file named `.tar.gz` that is actually a zip is
+// something a person uploads every day; a file with no extension at all
+// is what a network body is.  `sniff` reads the first bytes and
+// `of_extension` reads the name, and `detect` prefers the bytes — with
+// `extension_disagrees` there so a caller that wants to tell somebody
+// their file is misnamed can.
+//
+// A CODEC CAN BE NAMED AND UNAVAILABLE.  brotli-nv is staged and not on
+// the registry, so `ArcBrotli` is a variant this package RECOGNISES and
+// cannot decode.  That is better than not having the variant: a `.tar.br`
+// answers `ArcCodecUnavailable(ArcBrotli)` from the header, before a
+// byte of member data is read, rather than `ArcNotAnArchive` from
+// somewhere in the middle.  `codec_is_available` is the predicate, and
+// it is a function rather than a constant so the answer changes with the
+// build rather than with a comment.
+
+// How members are laid out.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.container_name(ArcTar))
+// ```
+pub enum ArcContainer
+    // A stream of 512-byte headers and data, with no index.  Readable
+    // from the front and not seekable; the whole stream is compressed
+    // from the outside when it is compressed at all.
+    ArcTar
+    // An index at the end pointing at entries, each compressed on its
+    // own.  Random access without reading the whole file, and no outer
+    // compression layer.
+    ArcZip
+
+// What compressed the bytes.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.codec_name(ArcZstd))
+// ```
+pub enum ArcCodec
+    // No compression: a bare `.tar`, or a zip entry stored.
+    ArcStore
+    // gzip, over flate-nv.
+    ArcGzip
+    // Zstandard, over zstd-nv.
+    ArcZstd
+    // LZ4's frame format, over lz4-nv.
+    ArcLz4
+    // Brotli.  RECOGNISED and NOT AVAILABLE: brotli-nv is staged as an
+    // interface and is not on the registry, so a `.tar.br` is answered
+    // `ArcCodecUnavailable` from the header rather than misread.  See
+    // `codec_is_available`.
+    ArcBrotli
+
+// A container and a codec together: what a file actually is.
+pub struct ArcFormat
+    // How the members are laid out.
+    container: ArcContainer
+    // What compressed them.  For `ArcZip` this is the codec the
+    // ENTRIES use, and the whole file has no outer layer.
+    codec: ArcCodec
+
+// The lower-case name of a container: `tar`, `zip`.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.container_name(ArcZip))
+// ```
+pub fn container_name(c: ArcContainer) -> Str []
+    todo("archive-nv.arcfmt.container_name")
+
+// The lower-case name of a codec: `store`, `gzip`, `zstd`, `lz4`,
+// `brotli`.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.codec_name(ArcGzip))
+// ```
+pub fn codec_name(c: ArcCodec) -> Str []
+    todo("archive-nv.arcfmt.codec_name")
+
+// A format from its two halves, refusing a combination that has no
+// meaning.
+//
+// `ArcNoSuchFormat` for a zip with an outer codec: zip compresses each
+// entry separately and has no outer layer, so `ArcZip` accepts
+// `ArcStore` here and the entries' own codec is named in
+// `arcwrite.ArcOptions`.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcZstd)
+//         Ok(f)  => println(arcfmt.format_name(f))
+//         Err(e) => println(e.message())
+// ```
+pub fn format(c: ArcContainer, codec: ArcCodec) -> Result<ArcFormat, ArcFault> []
+    todo("archive-nv.arcfmt.format")
+
+// The conventional name of a format: `tar`, `tar.gz`, `tar.zst`,
+// `tar.lz4`, `tar.br`, `zip`.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcGzip)
+//         Ok(f)  => println(arcfmt.format_name(f))
+//         Err(_) => println("no such format")
+// ```
+pub fn format_name(f: ArcFormat) -> Str []
+    todo("archive-nv.arcfmt.format_name")
+
+// Which container a format uses.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcZip, ArcStore)
+//         Ok(f)  => println(arcfmt.container_name(arcfmt.container_of(f)))
+//         Err(_) => println("no such format")
+// ```
+pub fn container_of(f: ArcFormat) -> ArcContainer []
+    todo("archive-nv.arcfmt.container_of")
+
+// Which codec a format uses.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcLz4)
+//         Ok(f)  => println(arcfmt.codec_name(arcfmt.codec_of(f)))
+//         Err(_) => println("no such format")
+// ```
+pub fn codec_of(f: ArcFormat) -> ArcCodec []
+    todo("archive-nv.arcfmt.codec_of")
+
+// True when this build can compress and decompress with this codec.
+//
+// `false` for `ArcBrotli` today, because brotli-nv is staged as an
+// interface and is not on the registry.  A FUNCTION rather than a
+// constant, so a build that gains the dependency changes the answer
+// rather than the comment beside it.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     let have = arcfmt.codec_is_available(ArcBrotli)
+//     println("${have}")
+// ```
+pub fn codec_is_available(c: ArcCodec) -> Bool []
+    todo("archive-nv.arcfmt.codec_is_available")
+
+// Every codec this build can actually use.
+//
+// What a `--help` prints, and what a service advertises in its
+// `Accept-Encoding` equivalent.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     for c in arcfmt.available_codecs()
+//         println(arcfmt.codec_name(c))
+// ```
+pub fn available_codecs() -> [ArcCodec] []
+    todo("archive-nv.arcfmt.available_codecs")
+
+// The package that provides a codec, for a message: `flate-nv`,
+// `zstd-nv`, `lz4-nv`, `brotli-nv`, or `""` for `ArcStore`.
+//
+// So `ArcCodecUnavailable`'s message can say WHICH package would make
+// it work, rather than leaving a reader to guess.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println(arcfmt.codec_package(ArcBrotli))
+// ```
+pub fn codec_package(c: ArcCodec) -> Str []
+    todo("archive-nv.arcfmt.codec_package")
+
+// How many bytes `sniff` needs to decide.
+//
+// A caller reading from a stream reads this many, calls `sniff`, and
+// feeds them back in — the number is published so it does not have to
+// guess and does not have to read more than it must.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     println("${arcfmt.magic_length()}")
+// ```
+pub fn magic_length() -> Int []
+    todo("archive-nv.arcfmt.magic_length")
+
+// The format the first bytes of a file identify, or `None`.
+//
+// `[]` — the bytes go in, the answer comes out, and this is what a
+// caller with a network body in hand uses before it has a name to look
+// at.
+//
+// The tar case is the interesting one: tar has no magic at offset 0 at
+// all.  Its `ustar` marker is at offset 257, and a header block is
+// identified by its checksum field agreeing with the block — so `sniff`
+// needs 512 bytes for tar and 4 for everything else, and
+// `magic_length` is the larger.
+//
+// ```novo
+// use arcfmt
+// use std.fs
+//
+// fn main() [io, fs]
+//     match fs.read_bytes("a.tar.gz")
+//         None      => println("no such file")
+//         Some(src) =>
+//             match arcfmt.sniff(src)
+//                 Some(f) => println(arcfmt.format_name(f))
+//                 None    => println("not an archive")
+// ```
+pub fn sniff(head: Bytes) -> ?ArcFormat []
+    todo("archive-nv.arcfmt.sniff")
+
+// The format a file NAME suggests, or `None`.
+//
+// `.tar`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar.lz4`,
+// `.tar.br`, `.zip`.  Nothing else; a `.jar` or a `.whl` is a zip and
+// a caller that wants them to be recognised says so by sniffing.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.of_extension("backup.tgz")
+//         Some(f) => println(arcfmt.format_name(f))
+//         None    => println("no format in that name")
+// ```
+pub fn of_extension(file_name: Str) -> ?ArcFormat []
+    todo("archive-nv.arcfmt.of_extension")
+
+// The format of a named file whose first bytes are in hand, preferring
+// the BYTES.
+//
+// A file named `.tar.gz` that is actually a zip is something a person
+// uploads every day, and believing the name is how an extractor
+// produces a message about a corrupt archive when the archive is fine.
+//
+// ```novo
+// use arcfmt
+// use std.fs
+//
+// fn main() [io, fs]
+//     match fs.read_bytes("upload.bin")
+//         None      => println("no such file")
+//         Some(src) =>
+//             match arcfmt.detect("upload.bin", src)
+//                 Some(f) => println(arcfmt.format_name(f))
+//                 None    => println("not an archive")
+// ```
+pub fn detect(file_name: Str, head: Bytes) -> ?ArcFormat []
+    todo("archive-nv.arcfmt.detect")
+
+// True when the name says one format and the bytes say another.
+//
+// The bytes still win; this is here so a service can tell the person
+// who uploaded the file that its name is wrong, which is a thing they
+// can fix and a corrupt-archive message is not.
+//
+// ```novo
+// use arcfmt
+// use std.fs
+// use std.bytes
+//
+// fn main() [io, fs]
+//     let src = fs.read_bytes("upload.zip") ?? bytes.zeros(0)
+//     let wrong = arcfmt.extension_disagrees("upload.zip", src)
+//     println("${wrong}")
+// ```
+pub fn extension_disagrees(file_name: Str, head: Bytes) -> Bool []
+    todo("archive-nv.arcfmt.extension_disagrees")
+
+// The extension a format is conventionally written with, with the
+// leading dot: `.tar.gz`, `.zip`.
+//
+// What `arcwrite` appends when a caller names a directory and a format
+// rather than a file.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcZstd)
+//         Ok(f)  => println(arcfmt.extension_for(f))
+//         Err(_) => println("no such format")
+// ```
+pub fn extension_for(f: ArcFormat) -> Str []
+    todo("archive-nv.arcfmt.extension_for")
+
+// True when the container can be read from the front without seeking.
+//
+// `true` for tar, `false` for zip — zip's index is at the END, so a zip
+// arriving over a socket cannot be read the way a tar can.  `arcread`
+// has two entry points for exactly this reason, and a caller choosing
+// between them reads this.
+//
+// ```novo
+// use arcfmt
+//
+// fn main() [io]
+//     let streamable = arcfmt.is_streamable(ArcTar)
+//     println("${streamable}")
+// ```
+pub fn is_streamable(c: ArcContainer) -> Bool []
+    todo("archive-nv.arcfmt.is_streamable")

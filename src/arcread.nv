@@ -1,0 +1,291 @@
+// arcread.nv — extraction: the guard decides, this module writes.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THE LOOP IS THE WHOLE MODULE, and it is four lines:
+//
+//     for every member the container yields
+//         (guard, verdict) = arcguard.judge(guard, member)
+//         match verdict
+//             ArcWrite(path) => write it, at exactly that path
+//             ArcSkip / ArcRefuse => record it, and carry on or stop
+//
+// No path is built anywhere else in this package.  That is the
+// property: an extractor with two ways of producing a destination has
+// one of them wrong, and the one that is wrong is never the one the
+// tests cover.
+//
+// AN EXTRACTION ANSWERS A REPORT AND NOT A COUNT.  `ArcReport` names
+// every member written, every member skipped and why, and the bytes
+// that went to disk.  A caller unpacking somebody else's archive has to
+// be able to say what it did — `tar -x` printing nothing is the
+// interface nobody can audit — and a report is also the only honest
+// answer when a policy skips rather than refuses: "it worked" is not
+// true of an extraction that dropped eleven members.
+//
+// A FAILURE LEAVES WHAT IT WROTE.  There is no rollback, and the
+// documentation says so rather than implying otherwise: undoing an
+// extraction means deleting a tree, this package does not delete, and a
+// half-written extraction that then deleted the wrong tree would be
+// worse than the half-written extraction.  A caller that needs atomicity
+// extracts into a temporary directory (tempdir-nv) and renames.
+//
+// TWO ENTRY POINTS FOR STREAMS, AND THE REASON IS THE FORMAT.  A tar
+// can be extracted as it arrives; a zip cannot, because its index is at
+// the end.  `extract_from` takes a `Read[e]` and handles both — by
+// buffering a zip, which it says it does — and `extract_bytes` is for a
+// caller that already has the whole thing.
+
+use arcerr
+use arcfmt
+use arcguard
+
+// What an extraction did.
+pub struct ArcReport
+    // The path of every member written, in the order written.
+    written: [Str]
+    // Every member NOT written, with the verdict that says why.
+    skipped: [arcguard.ArcVerdict]
+    // How many bytes of member data reached the disk.
+    bytes_written: Int
+    // What the archive was.
+    format: arcfmt.ArcFormat
+    // True when the extraction stopped early.  A report with this set
+    // describes a tree that is incomplete, and `written` is what is in
+    // it.
+    stopped_early: Bool
+
+// Extract a file on disk into a directory, with the safe policy.
+//
+// `[fs]`.  The root must exist and be a directory — `ArcRootUnusable`
+// when it is not, answered before anything is read, because the
+// alternative is discovering it after decompressing a gigabyte.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("release.tar.gz", "/srv/unpack")
+//         Ok(r)  => println("${arcread.written_count(r)}")
+//         Err(f) => println(f.message())
+// ```
+pub fn extract_file(archive_path: Str, root: Str) -> Result<ArcReport, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcread.extract_file")
+
+// Extract a file on disk with a policy the caller names.
+//
+// `[fs]`.
+//
+// ```novo
+// use arcread
+// use arcguard
+//
+// fn main() [io, fs]
+//     let p = arcguard.with_refuse(arcguard.defaults(), false)
+//     match arcread.extract_file_with("release.tar.gz", "/srv/unpack", p)
+//         Ok(r)  => println("${arcread.skipped_count(r)}")
+//         Err(f) => println(f.message())
+// ```
+pub fn extract_file_with(archive_path: Str, root: Str,
+                         p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcread.extract_file_with")
+
+// Extract an archive already in memory.
+//
+// `[fs]` — the disk it writes to, and nothing for the source.
+//
+// ```novo
+// use arcread
+// use arcguard
+// use std.bytes
+//
+// fn main() [io, fs]
+//     match arcread.extract_bytes(bytes.zeros(0), "/srv/unpack", arcguard.defaults())
+//         Ok(r)  => println("${arcread.written_count(r)}")
+//         Err(f) => println(f.message())
+// ```
+pub fn extract_bytes(src: Bytes, root: Str,
+                     p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcread.extract_bytes")
+
+// Extract an archive arriving from a caller's stream.
+//
+// `[e, fs]` — whatever the stream costs, plus the disk.  A caller
+// handing a file pays `[fs]`; one handing a socket pays `[net, fs]`,
+// declared where the socket's impl is.  **This is the function that
+// makes a network body need no temporary file**: a `.tar.gz` download
+// is decompressed and written member by member as it arrives, and the
+// archive is never on the disk at all.
+//
+// A ZIP IS BUFFERED, because its index is at the end: there is no way
+// to know what a zip's first entry is called until the whole thing has
+// arrived.  The function does it rather than refusing, and says so
+// here, so that a caller who cannot afford the memory checks
+// `arcfmt.is_streamable` first.
+//
+// ```novo
+// use arcread
+// use arcguard
+// use std.fs
+//
+// fn unpack(path: Str, root: Str) -> Result<ArcReport, ArcFault> [io, fs]
+//     match File.open_read(path)
+//         None    => Err(ArcRootUnusable(path))
+//         Some(h) =>
+//             let src: File = h
+//             arcread.extract_from(src, root, arcguard.defaults())
+//
+// fn main() [io, fs]
+//     match unpack("release.tar.zst", "/srv/unpack")
+//         Ok(r)  => println("${arcread.written_count(r)}")
+//         Err(f) => println(f.message())
+// ```
+pub fn extract_from<S: Read[e]>(src: S, root: Str,
+                                p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [e, fs]
+    todo("archive-nv.arcread.extract_from")
+
+// Extract ONE named member's bytes, without writing anything.
+//
+// `[fs]` for the archive it reads, and no write at all.  What a
+// package manager reading a manifest out of a `.tar.gz` wants, and what
+// a viewer showing one file of an archive wants.
+//
+// `None` when there is no such member.  The name is compared after
+// `arcguard.normalise`, so `./README.md` and `README.md` are the same
+// member — which they are in the archive.
+//
+// ```novo
+// use arcread
+// use std.bytes
+//
+// fn main() [io, fs]
+//     match arcread.read_member("release.tar.gz", "novo.toml")
+//         Err(f)   => println(f.message())
+//         Ok(None) => println("not in there")
+//         Ok(Some(data)) => println("${bytes.len(data)}")
+// ```
+pub fn read_member(archive_path: Str, member: Str) -> Result<?Bytes, arcerr.ArcFault> [fs]
+    todo("archive-nv.arcread.read_member")
+
+// Extract one named member from an archive in memory.
+//
+// `[]`.  The whole of member extraction with no disk anywhere, which is
+// what the package's own tests use.
+//
+// ```novo
+// use arcread
+// use std.bytes
+//
+// fn main() [io]
+//     match arcread.read_member_bytes(bytes.zeros(0), "novo.toml")
+//         Err(f)         => println(f.message())
+//         Ok(None)       => println("not in there")
+//         Ok(Some(data)) => println("${bytes.len(data)}")
+// ```
+pub fn read_member_bytes(src: Bytes, member: Str) -> Result<?Bytes, arcerr.ArcFault> []
+    todo("archive-nv.arcread.read_member_bytes")
+
+// How many members were written.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Ok(r)  => println("${arcread.written_count(r)}")
+//         Err(_) => println("could not extract it")
+// ```
+pub fn written_count(r: ArcReport) -> Int []
+    todo("archive-nv.arcread.written_count")
+
+// The paths written, in the order written.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Err(_) => println("could not extract it")
+//         Ok(r)  =>
+//             for p in arcread.written(r)
+//                 println(p)
+// ```
+pub fn written(r: ArcReport) -> [Str] []
+    todo("archive-nv.arcread.written")
+
+// How many members were not written.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Ok(r)  => println("${arcread.skipped_count(r)}")
+//         Err(_) => println("could not extract it")
+// ```
+pub fn skipped_count(r: ArcReport) -> Int []
+    todo("archive-nv.arcread.skipped_count")
+
+// Every member not written, with the verdict that says why.
+//
+// ```novo
+// use arcread
+// use arcguard
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Err(_) => println("could not extract it")
+//         Ok(r)  =>
+//             for v in arcread.skipped(r)
+//                 println(arcguard.verdict_reason(v))
+// ```
+pub fn skipped(r: ArcReport) -> [arcguard.ArcVerdict] []
+    todo("archive-nv.arcread.skipped")
+
+// How many bytes of member data reached the disk.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Ok(r)  => println("${arcread.bytes_written(r)}")
+//         Err(_) => println("could not extract it")
+// ```
+pub fn bytes_written(r: ArcReport) -> Int []
+    todo("archive-nv.arcread.bytes_written")
+
+// True when the extraction stopped before the end of the archive.
+//
+// The tree is then incomplete and `written` is what is in it.  A
+// caller that cares extracts into a temporary directory and renames on
+// success; this package does not delete, so there is no rollback here
+// to call.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Ok(r)  => println("${arcread.stopped_early(r)}")
+//         Err(_) => println("could not extract it")
+// ```
+pub fn stopped_early(r: ArcReport) -> Bool []
+    todo("archive-nv.arcread.stopped_early")
+
+// A one-line summary of a report, for a log: how many written, how many
+// skipped, how many bytes.
+//
+// Here rather than at every call site, so two programs using this
+// package say the same thing about the same extraction.
+//
+// ```novo
+// use arcread
+//
+// fn main() [io, fs]
+//     match arcread.extract_file("a.tar", "/srv/unpack")
+//         Ok(r)  => println(arcread.render_report(r))
+//         Err(_) => println("could not extract it")
+// ```
+pub fn render_report(r: ArcReport) -> Str []
+    todo("archive-nv.arcread.render_report")

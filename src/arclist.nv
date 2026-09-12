@@ -1,0 +1,289 @@
+// arclist.nv — what is in there, without unpacking it.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// LISTING IS A DIFFERENT OPERATION FROM EXTRACTING, and separating them
+// is most of what makes an archive tool usable.  A person asked to
+// unpack something they did not make wants to see what it contains
+// first; a service accepting an upload wants to apply its limits before
+// it has written anything; and a `tar -t` that had to extract to a
+// temporary directory would be a `tar -t` nobody used.
+//
+// A LISTING COSTS WHAT THE CONTAINER COSTS.  A zip's index is at the
+// end, so listing one is two reads — the tail, then the directory —
+// and is O(1) in the archive's size.  A tar has no index at all, so
+// listing one reads every header block, which means DECOMPRESSING the
+// whole stream for a `.tar.gz`.  `arcfmt.is_streamable` is the fact
+// behind that, and `estimated_reads` is this module saying the cost out
+// loud so a caller listing a four-gigabyte `.tar.zst` over a network
+// knows what it asked for.
+//
+// THE LISTING IS JUDGED TOO, and that is the point of `judged`.  The
+// members come back with the verdict `arcguard` would give each of
+// them, so a service can refuse an upload — with the offending member
+// named — before it has created a directory.  The same function decides
+// it that `arcread` uses, which is the property that matters: a listing
+// that said "this is fine" and an extraction that then refused a member
+// would be two rules, and one of them would be wrong.
+
+use arcerr
+use arcfmt
+use arcguard
+use arcmember
+
+// What an archive contains.
+pub struct ArcListing
+    // What the archive is.
+    format: arcfmt.ArcFormat
+    // The members, in the order the container carries them — which for
+    // tar is the order they were written and for zip is the order of
+    // the central directory.
+    members: [arcmember.ArcMember]
+    // The members' uncompressed sizes summed, or `-1` when any member's
+    // size is unknown.
+    total_size: Int
+    // The archive's own size in bytes.
+    archive_size: Int
+
+// List a file on disk.
+//
+// `[fs]`.  The format is detected from the bytes; a name that disagrees
+// with them does not change the answer.
+//
+// ```novo
+// use arclist
+// use arcfmt
+//
+// fn main() [io, fs]
+//     match arclist.list_file("release.tar.gz")
+//         Err(f) => println(f.message())
+//         Ok(l)  => println("${arclist.count(l)}")
+// ```
+pub fn list_file(path: Str) -> Result<ArcListing, arcerr.ArcFault> [fs]
+    todo("archive-nv.arclist.list_file")
+
+// List an archive already in memory.
+//
+// `[]` — no disk at all.  For a caller holding a request body, and the
+// function every test in this package's listing suite calls.
+//
+// ```novo
+// use arclist
+// use std.bytes
+//
+// fn main() [io]
+//     match arclist.list_bytes(bytes.zeros(0))
+//         Err(f) => println(f.message())
+//         Ok(l)  => println("${arclist.count(l)}")
+// ```
+pub fn list_bytes(src: Bytes) -> Result<ArcListing, arcerr.ArcFault> []
+    todo("archive-nv.arclist.list_bytes")
+
+// List an archive arriving from a caller's stream.
+//
+// `[e]` — charged whatever the stream costs and NOTHING else: this
+// reads and does not write, so there is no `[fs]` on the row.  A caller
+// handing a buffer pays nothing; one handing a socket pays `[net]`,
+// declared where the socket's impl is.
+//
+// A tar streams; a ZIP DOES NOT, because its index is at the end.  A
+// zip here is read to the end into memory first, which is the honest
+// thing to do rather than pretending — `arcfmt.is_streamable` says
+// which is which, and a caller that cannot afford it checks.
+//
+// ```novo
+// use arclist
+// use std.fs
+//
+// fn list_it(path: Str) -> Result<ArcListing, ArcFault> [io, fs]
+//     match File.open_read(path)
+//         None    => Err(ArcRootUnusable(path))
+//         Some(h) =>
+//             let src: File = h
+//             arclist.list_from(src)
+//
+// fn main() [io, fs]
+//     match list_it("release.tar.gz")
+//         Ok(l)  => println("${arclist.count(l)}")
+//         Err(f) => println(f.message())
+// ```
+pub fn list_from<S: Read[e]>(src: S) -> Result<ArcListing, arcerr.ArcFault> [e]
+    todo("archive-nv.arclist.list_from")
+
+// How many members a listing holds.
+//
+// ```novo
+// use arclist
+//
+// fn main() [io, fs]
+//     match arclist.list_file("release.zip")
+//         Ok(l)  => println("${arclist.count(l)}")
+//         Err(_) => println("could not list it")
+// ```
+pub fn count(l: ArcListing) -> Int []
+    todo("archive-nv.arclist.count")
+
+// The members, in the container's own order.
+//
+// ```novo
+// use arclist
+// use arcmember
+//
+// fn main() [io, fs]
+//     match arclist.list_file("release.zip")
+//         Err(_) => println("could not list it")
+//         Ok(l)  =>
+//             for m in arclist.members(l)
+//                 println(arcmember.name_of(m))
+// ```
+pub fn members(l: ArcListing) -> [arcmember.ArcMember] []
+    todo("archive-nv.arclist.members")
+
+// What the archive is.
+//
+// ```novo
+// use arclist
+// use arcfmt
+//
+// fn main() [io, fs]
+//     match arclist.list_file("release.tgz")
+//         Ok(l)  => println(arcfmt.format_name(arclist.format_of(l)))
+//         Err(_) => println("could not list it")
+// ```
+pub fn format_of(l: ArcListing) -> arcfmt.ArcFormat []
+    todo("archive-nv.arclist.format_of")
+
+// The uncompressed sizes summed, or `-1` when any member's size is
+// unknown.
+//
+// The number a caller checks against its own budget before it extracts
+// — the decompression-bomb question asked from the listing rather than
+// from the disk.
+//
+// ```novo
+// use arclist
+//
+// fn main() [io, fs]
+//     match arclist.list_file("upload.zip")
+//         Ok(l)  => println("${arclist.total_size(l)}")
+//         Err(_) => println("could not list it")
+// ```
+pub fn total_size(l: ArcListing) -> Int []
+    todo("archive-nv.arclist.total_size")
+
+// How many bytes the archive itself occupies.
+//
+// Beside `total_size` it is the expansion ratio, which is the number a
+// bomb is recognised by: a 42-kilobyte zip whose members sum to four
+// petabytes says so here, before anything is written.
+//
+// ```novo
+// use arclist
+//
+// fn main() [io, fs]
+//     match arclist.list_file("upload.zip")
+//         Ok(l)  => println("${arclist.archive_size(l)}")
+//         Err(_) => println("could not list it")
+// ```
+pub fn archive_size(l: ArcListing) -> Int []
+    todo("archive-nv.arclist.archive_size")
+
+// A member by name, or `None`.
+//
+// ```novo
+// use arclist
+// use arcmember
+//
+// fn main() [io, fs]
+//     match arclist.list_file("release.zip")
+//         Err(_) => println("could not list it")
+//         Ok(l)  =>
+//             match arclist.member_named(l, "README.md")
+//                 Some(m) => println("${arcmember.size_of(m)}")
+//                 None    => println("not in there")
+// ```
+pub fn member_named(l: ArcListing, name: Str) -> ?arcmember.ArcMember []
+    todo("archive-nv.arclist.member_named")
+
+// Every member paired with the verdict a policy would give it.
+//
+// `[]`.  THE FUNCTION A SERVICE CALLS BEFORE IT UNPACKS ANYTHING: it
+// gets the whole refusal set in one pass, with each member named, and
+// can answer the person who uploaded the archive rather than leaving
+// half a tree behind.
+//
+// The same `arcguard.judge` `arcread` uses, threaded the same way — so
+// a listing that says a member would be written and an extraction that
+// then refuses it cannot disagree.
+//
+// ```novo
+// use arclist
+// use arcguard
+//
+// fn main() [io, fs]
+//     match arclist.list_file("upload.tar")
+//         Err(_) => println("could not list it")
+//         Ok(l)  =>
+//             for pair in arclist.judged(l, "/srv/unpack", arcguard.defaults())
+//                 println(arcguard.verdict_name(pair.1))
+// ```
+pub fn judged(l: ArcListing, root: Str,
+              p: arcguard.ArcPolicy) -> [(arcmember.ArcMember, arcguard.ArcVerdict)] []
+    todo("archive-nv.arclist.judged")
+
+// Every member a policy would NOT write, with the reason.
+//
+// `judged` filtered to the refusals and skips, which is what a report
+// prints.
+//
+// ```novo
+// use arclist
+// use arcguard
+//
+// fn main() [io, fs]
+//     match arclist.list_file("upload.tar")
+//         Err(_) => println("could not list it")
+//         Ok(l)  =>
+//             for v in arclist.rejected(l, "/srv/unpack", arcguard.defaults())
+//                 println(arcguard.verdict_reason(v))
+// ```
+pub fn rejected(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> [arcguard.ArcVerdict] []
+    todo("archive-nv.arclist.rejected")
+
+// True when a policy would accept every member.
+//
+// The one-line form of `rejected`, for a caller that only needs the
+// answer.
+//
+// ```novo
+// use arclist
+// use arcguard
+//
+// fn main() [io, fs]
+//     match arclist.list_file("upload.tar")
+//         Err(_) => println("could not list it")
+//         Ok(l)  =>
+//             let ok = arclist.is_acceptable(l, "/srv/unpack", arcguard.defaults())
+//             println("${ok}")
+// ```
+pub fn is_acceptable(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> Bool []
+    todo("archive-nv.arclist.is_acceptable")
+
+// How many reads of the archive a listing of this format costs: 2 for a
+// zip, and the whole stream for a tar.
+//
+// `-1` means "all of it".  The cost said out loud, because a caller
+// listing a four-gigabyte `.tar.zst` over a network is decompressing
+// four gigabytes and nothing else in the API says so.
+//
+// ```novo
+// use arclist
+// use arcfmt
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcZstd)
+//         Ok(f)  => println("${arclist.estimated_reads(f)}")
+//         Err(_) => println("no such format")
+// ```
+pub fn estimated_reads(f: arcfmt.ArcFormat) -> Int []
+    todo("archive-nv.arclist.estimated_reads")

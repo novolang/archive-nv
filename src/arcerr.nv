@@ -1,0 +1,159 @@
+// arcerr.nv — every way an archive operation can stop, as one enum.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// THREE KINDS, AND THE DISTINCTION IS OPERATIONAL.  A fault here is
+// either the ARCHIVE's (it is corrupt, it uses a codec this build has
+// not got), the FILESYSTEM's (a directory would not open, a disk is
+// full), or the CALLER's POLICY (a member was refused because it would
+// escape, or because it is over a limit).  `is_archive_fault`,
+// `is_disk_fault` and `is_policy_fault` split them, because the three
+// have different responses: report the file as bad, report the machine
+// as broken, or report what was skipped.
+//
+// EVERY VARIANT NAMES THE MEMBER.  An extraction of nine thousand
+// members that stops with "permission denied" and no name in it is an
+// hour of guessing, and the enum is the place to make that impossible
+// rather than the message formatter.
+
+use arcfmt
+
+// Everything that can go wrong.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     println(arcerr.fault_message(ArcMemberRefused("../../etc/passwd", "escapes the root")))
+// ```
+pub enum ArcFault
+    // The bytes are not the container they claimed: a tar whose header
+    // block does not check out, a zip with no end-of-directory record.
+    // The offset is where the reader gave up.
+    ArcNotAnArchive(offset: Int)
+    // The container is recognised and the archive is damaged, at this
+    // member and this offset.
+    ArcCorrupt(member: Str, offset: Int)
+    // The archive ended in the middle of a member.  Separate from
+    // `ArcCorrupt` because the repair is different: a truncated
+    // download is re-fetched, a corrupt archive is not.
+    ArcTruncated(member: Str)
+    // The archive uses a compression codec this build cannot provide.
+    // Answered from the HEADER, before a byte of member data is read,
+    // so a caller that cannot proceed learns it in the first
+    // milliseconds rather than the last.
+    ArcCodecUnavailable(codec: arcfmt.ArcCodec)
+    // A member was refused by the extraction policy.  The reason is a
+    // sentence from `arcguard`, and the member is named as the ARCHIVE
+    // spells it — not as it would have been written, because the whole
+    // point is that it was not.
+    ArcMemberRefused(member: Str, reason: Str)
+    // A limit in the policy was passed: too many members, a member too
+    // large, an archive whose members sum past the budget.  The limit
+    // and the value are both named, because "too large" without the
+    // two numbers cannot be acted on.
+    ArcLimitExceeded(limit_name: Str, limit: Int, found: Int)
+    // The filesystem refused: the path could not be opened, created,
+    // or written.  The path is the one the operation was working on.
+    ArcDiskFailed(path: Str)
+    // The extraction root does not exist, is not a directory, or
+    // cannot be entered.  Distinguished from `ArcDiskFailed` because it
+    // is a caller's mistake and is discovered before anything is
+    // written.
+    ArcRootUnusable(path: Str)
+    // A member of a kind this package will not write to a disk: a
+    // device node, a FIFO, a socket.  Named rather than skipped
+    // silently, because a backup that quietly dropped a device node is
+    // a backup that does not restore.
+    ArcUnwritableKind(member: Str, kind_name: Str)
+    // The caller asked for a container or codec combination that has no
+    // meaning — a zip with an outer gzip layer, say, since zip
+    // compresses per entry.
+    ArcNoSuchFormat(description: Str)
+
+// The sentence a `Result<_, ArcFault>` carries.
+//
+// SPEC § 3.4 admits a type as a `Result`'s error type only when it
+// implements `Error`, so this impl is what lets every function in the
+// package name its own refusal instead of returning `Result<_, Str>`
+// and losing the variant a caller wanted to match on.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     println(arcerr.fault_message(ArcTruncated("src/main.nv")))
+// ```
+impl Error for ArcFault
+    // Panics with `not implemented` until the bodies land.
+    fn message(self) -> Str
+        todo("archive-nv.arcerr.ArcFault.message")
+
+// The same sentence as a free function, for a caller holding a fault
+// it is not returning.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     println(arcerr.fault_message(ArcRootUnusable("/nonexistent")))
+// ```
+pub fn fault_message(f: ArcFault) -> Str []
+    todo("archive-nv.arcerr.fault_message")
+
+// The member a fault is about, or `""` when it is about the archive as
+// a whole.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     println(arcerr.member_of(ArcTruncated("src/main.nv")))
+// ```
+pub fn member_of(f: ArcFault) -> Str []
+    todo("archive-nv.arcerr.member_of")
+
+// True when the ARCHIVE is at fault: corrupt, truncated, not an
+// archive, or using a codec this build has not got.
+//
+// A service reporting an upload back to the person who made it answers
+// these; the others are its own problem.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     let theirs = arcerr.is_archive_fault(ArcTruncated("a"))
+//     println("${theirs}")
+// ```
+pub fn is_archive_fault(f: ArcFault) -> Bool []
+    todo("archive-nv.arcerr.is_archive_fault")
+
+// True when the MACHINE is at fault: a disk that would not take the
+// write, a root that cannot be entered.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     let ours = arcerr.is_disk_fault(ArcDiskFailed("/mnt/full/x"))
+//     println("${ours}")
+// ```
+pub fn is_disk_fault(f: ArcFault) -> Bool []
+    todo("archive-nv.arcerr.is_disk_fault")
+
+// True when the caller's POLICY refused: an escape, a limit, a kind
+// this package will not write.
+//
+// The interesting one for a report, because it is the set an operator
+// can change their mind about.
+//
+// ```novo
+// use arcerr
+//
+// fn main() [io]
+//     let policy = arcerr.is_policy_fault(ArcMemberRefused("../x", "escapes"))
+//     println("${policy}")
+// ```
+pub fn is_policy_fault(f: ArcFault) -> Bool []
+    todo("archive-nv.arcerr.is_policy_fault")

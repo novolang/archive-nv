@@ -1,0 +1,167 @@
+// arcfmt_tests.nv — detection, and the codec that is named and not
+// available.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: archive-nv.<module>.<fn>`.
+
+use std.test
+use std.bytes
+use arcfmt
+
+@test
+fn test_the_container_and_codec_names() [io]
+    test.case("containers")
+    test.assert(arcfmt.container_name(ArcTar) == "tar")
+    test.assert(arcfmt.container_name(ArcZip) == "zip")
+
+    test.case("codecs")
+    test.assert(arcfmt.codec_name(ArcStore) == "store")
+    test.assert(arcfmt.codec_name(ArcGzip) == "gzip")
+    test.assert(arcfmt.codec_name(ArcZstd) == "zstd")
+    test.assert(arcfmt.codec_name(ArcLz4) == "lz4")
+    test.assert(arcfmt.codec_name(ArcBrotli) == "brotli")
+
+@test
+fn test_a_zip_has_no_outer_codec() [io]
+    // Tar compresses the WHOLE stream from the outside; zip compresses
+    // each entry separately.  A gzipped zip is not a thing, and the
+    // constructor says so rather than letting a caller build one.
+    test.case("tar plus gzip is a format")
+    match arcfmt.format(ArcTar, ArcGzip)
+        Ok(f)  => test.assert(arcfmt.format_name(f) == "tar.gz")
+        Err(_) => test.assert(false)
+
+    test.case("zip stored is a format")
+    match arcfmt.format(ArcZip, ArcStore)
+        Ok(f)  => test.assert(arcfmt.format_name(f) == "zip")
+        Err(_) => test.assert(false)
+
+    test.case("zip plus gzip is refused by name")
+    match arcfmt.format(ArcZip, ArcGzip)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_conventional_names_and_extensions() [io]
+    test.case("a bare tar")
+    match arcfmt.format(ArcTar, ArcStore)
+        Ok(f)  => test.assert(arcfmt.extension_for(f) == ".tar")
+        Err(_) => test.assert(false)
+
+    test.case("tar.zst")
+    match arcfmt.format(ArcTar, ArcZstd)
+        Ok(f)  => test.assert(arcfmt.extension_for(f) == ".tar.zst")
+        Err(_) => test.assert(false)
+
+    test.case("zip")
+    match arcfmt.format(ArcZip, ArcStore)
+        Ok(f)  => test.assert(arcfmt.extension_for(f) == ".zip")
+        Err(_) => test.assert(false)
+
+@test
+fn test_the_extension_table() [io]
+    test.case("the long spelling")
+    match arcfmt.of_extension("release.tar.gz")
+        Some(f) => test.assert(arcfmt.format_name(f) == "tar.gz")
+        None    => test.assert(false)
+
+    test.case("the short one")
+    match arcfmt.of_extension("release.tgz")
+        Some(f) => test.assert(arcfmt.format_name(f) == "tar.gz")
+        None    => test.assert(false)
+
+    test.case("zstd's short spelling")
+    match arcfmt.of_extension("release.tzst")
+        Some(f) => test.assert(arcfmt.format_name(f) == "tar.zst")
+        None    => test.assert(false)
+
+    test.case("a zip")
+    match arcfmt.of_extension("release.zip")
+        Some(f) => test.assert(arcfmt.container_name(arcfmt.container_of(f)) == "zip")
+        None    => test.assert(false)
+
+    test.case("a name with no archive extension is None, not a guess")
+    match arcfmt.of_extension("README.md")
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("a .jar is a zip and this table does NOT say so — sniff does")
+    match arcfmt.of_extension("app.jar")
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+@test
+fn test_sniffing_needs_five_hundred_and_twelve_bytes_because_of_tar() [io]
+    // Tar has no magic at offset 0 at all: its `ustar` marker is at
+    // offset 257 and a header block is identified by its checksum.
+    test.case("the published length covers a whole tar block")
+    test.assert(arcfmt.magic_length() == 512)
+
+    test.case("too few bytes is None rather than a guess")
+    match arcfmt.sniff(bytes.zeros(4))
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("and 512 zero bytes are not a tar either — the checksum does not agree")
+    match arcfmt.sniff(bytes.zeros(512))
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+@test
+fn test_the_bytes_beat_the_name() [io]
+    // A file named .tar.gz that is actually a zip is something a person
+    // uploads every day; believing the name is how an extractor
+    // produces a message about a corrupt archive when the archive is
+    // fine.
+    let zip_magic = bytes.from_byte_list([80, 75, 3, 4])
+
+    test.case("a zip named .tar.gz is detected as a zip")
+    match arcfmt.detect("upload.tar.gz", zip_magic)
+        Some(f) => test.assert(arcfmt.container_name(arcfmt.container_of(f)) == "zip")
+        None    => test.assert(false)
+
+    test.case("and the disagreement is reportable, so a person can be told")
+    test.assert(arcfmt.extension_disagrees("upload.tar.gz", zip_magic))
+
+    test.case("a correctly named file does not disagree")
+    test.assert(arcfmt.extension_disagrees("upload.zip", zip_magic) == false)
+
+@test
+fn test_brotli_is_recognised_and_not_available() [io]
+    // brotli-nv is staged as an interface and is not on the registry.
+    // Recognising it is better than not having the variant: a `.tar.br`
+    // answers a named refusal from the header rather than "not an
+    // archive" from somewhere in the middle.
+    test.case("the extension is recognised")
+    match arcfmt.of_extension("release.tar.br")
+        Some(f) => test.assert(arcfmt.codec_name(arcfmt.codec_of(f)) == "brotli")
+        None    => test.assert(false)
+
+    test.case("and the codec is not available in this build")
+    test.assert(arcfmt.codec_is_available(ArcBrotli) == false)
+
+    test.case("the others are")
+    test.assert(arcfmt.codec_is_available(ArcStore))
+    test.assert(arcfmt.codec_is_available(ArcGzip))
+    test.assert(arcfmt.codec_is_available(ArcZstd))
+    test.assert(arcfmt.codec_is_available(ArcLz4))
+
+    test.case("so the available list has four of the five")
+    test.assert(arcfmt.available_codecs().len() == 4)
+
+    test.case("and the refusal can say which package would fix it")
+    test.assert(arcfmt.codec_package(ArcBrotli) == "brotli-nv")
+
+    test.case("store needs no package")
+    test.assert(arcfmt.codec_package(ArcStore) == "")
+
+@test
+fn test_only_tar_can_be_read_from_the_front() [io]
+    // A zip's index is at the END, so a zip arriving over a socket
+    // cannot be read the way a tar can.  Two entry points in arcread
+    // exist because of this one fact.
+    test.case("tar streams")
+    test.assert(arcfmt.is_streamable(ArcTar))
+
+    test.case("zip does not")
+    test.assert(arcfmt.is_streamable(ArcZip) == false)

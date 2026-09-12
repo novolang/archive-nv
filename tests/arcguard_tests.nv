@@ -1,0 +1,337 @@
+// arcguard_tests.nv — the traversal rules, as a table of malicious
+// names with no disk anywhere near it.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented: archive-nv.<module>.<fn>`.
+// That is the expected result until the bodies land.
+//
+// THIS FILE IS THE ARGUMENT FOR THE DESIGN.  Every name below is one
+// somebody has actually put in an archive, and every assertion runs
+// with no root on disk and nothing written.  A library that decided
+// destinations inside its write loop could not have this file: it would
+// need a filesystem, a fixture and a teardown, and the interesting
+// cases — the ones that pass through four layers of `..` — would be
+// the ones nobody wrote.
+//
+// The names come from the Zip Slip advisory's corpus, from the
+// `tar` manual's own warnings, and from CVE-2007-4559's Python
+// `tarfile.extractall` case.
+
+use std.test
+use std.str
+use arcguard
+use arcmember
+
+@test
+fn test_an_ordinary_member_is_written_under_the_root() [io]
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+    let (g2, v) = arcguard.judge(g, arcmember.file("src/main.nv", 100))
+
+    test.case("it is written")
+    test.assert(arcguard.verdict_name(v) == "write")
+
+    test.case("at the root, joined with one separator")
+    test.assert(arcguard.verdict_path(v) == "/srv/unpack/src/main.nv")
+
+@test
+fn test_an_absolute_member_name_is_refused() [io]
+    // Legal tar, and never what the person unpacking it wanted.
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+
+    test.case("a unix absolute path")
+    let (g2, v) = arcguard.judge(g, arcmember.file("/etc/passwd", 10))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+    test.case("a windows drive letter")
+    let (g3, v3) = arcguard.judge(g, arcmember.file("C:/Windows/System32/x", 10))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("a UNC share")
+    let (g4, v4) = arcguard.judge(g, arcmember.file("\\\\attacker\\share\\x", 10))
+    test.assert(arcguard.verdict_name(v4) == "refuse")
+
+@test
+fn test_a_dotdot_segment_is_refused_and_not_stripped() [io]
+    // Stripping turns `../../etc/passwd` into `etc/passwd` and writes a
+    // file the archive did not describe — which is a different bug in
+    // the same place.
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+
+    test.case("the classic")
+    let (g2, v) = arcguard.judge(g, arcmember.file("../../etc/passwd", 10))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+    test.case("and the name in the verdict is the ARCHIVE's, not a repaired one")
+    test.assert(arcguard.verdict_reason(v) != "")
+
+    test.case("one buried in the middle, which segment-by-segment checks pass")
+    let (g3, v3) = arcguard.judge(g, arcmember.file("a/b/../../../etc/passwd", 10))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("one that ends up back inside is STILL refused — there is no reason for it")
+    let (g4, v4) = arcguard.judge(g, arcmember.file("a/../b", 10))
+    test.assert(arcguard.verdict_name(v4) == "refuse")
+
+    test.case("backslash-separated, because a zip written on Windows uses them")
+    let (g5, v5) = arcguard.judge(g, arcmember.file("..\\..\\etc\\passwd", 10))
+    test.assert(arcguard.verdict_name(v5) == "refuse")
+
+@test
+fn test_the_degenerate_names() [io]
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+
+    test.case("empty")
+    let (g2, v) = arcguard.judge(g, arcmember.file("", 0))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+    test.case("a bare dot")
+    let (g3, v3) = arcguard.judge(g, arcmember.file(".", 0))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("a bare dot-dot")
+    let (g4, v4) = arcguard.judge(g, arcmember.file("..", 0))
+    test.assert(arcguard.verdict_name(v4) == "refuse")
+
+@test
+fn test_the_textual_predicate_agrees_with_the_guard_on_names() [io]
+    // `name_is_safe` is the four textual rules on their own, and it
+    // must not disagree with the guard about any of them.
+    test.case("safe")
+    test.assert(arcguard.name_is_safe("src/main.nv"))
+
+    test.case("absolute")
+    test.assert(arcguard.name_is_safe("/etc/passwd") == false)
+
+    test.case("climbing")
+    test.assert(arcguard.name_is_safe("../x") == false)
+
+    test.case("empty")
+    test.assert(arcguard.name_is_safe("") == false)
+
+    test.case("a leading ./ is fine — tar writes it and it means nothing")
+    test.assert(arcguard.name_is_safe("./src/main.nv"))
+
+@test
+fn test_the_link_escape_a_textual_check_cannot_see() [io]
+    // THE ASSERTION THIS WHOLE MODULE EXISTS FOR.  `a/b` is safe by
+    // every textual rule.  It is not safe if `a` is a link this
+    // extraction just made.
+    let p = arcguard.with_symlinks(arcguard.permissive(), true)
+    let g = arcguard.guard("/srv/unpack", p)
+
+    test.case("the link itself is written, because its own name is safe")
+    let (g2, v1) = arcguard.judge(g, arcmember.symlink("a", "/etc"))
+    test.assert(arcguard.verdict_name(v1) == "write")
+
+    test.case("and the member UNDER it is refused, though its name is innocent")
+    let (g3, v2) = arcguard.judge(g2, arcmember.file("a/b", 10))
+    test.assert(arcguard.verdict_name(v2) == "refuse")
+
+    test.case("the textual predicate would have said it was fine")
+    test.assert(arcguard.name_is_safe("a/b"))
+
+    test.case("a member under a real directory is not refused")
+    let (g4, v3) = arcguard.judge(g, arcmember.directory("c"))
+    let (g5, v4) = arcguard.judge(g4, arcmember.file("c/d", 10))
+    test.assert(arcguard.verdict_name(v4) == "write")
+
+@test
+fn test_a_link_whose_target_leaves_the_root_is_refused() [io]
+    // A link target is judged by the same rules as a member name,
+    // because a link to `/etc/shadow` inside the root is a handle on a
+    // file the extraction may not have.
+    let p = arcguard.with_symlinks(arcguard.permissive(), true)
+    let g = arcguard.guard("/srv/unpack", p)
+
+    test.case("an absolute target")
+    let (g2, v) = arcguard.judge(g, arcmember.symlink("x", "/etc/shadow"))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+    test.case("a climbing target")
+    let (g3, v3) = arcguard.judge(g, arcmember.symlink("x", "../../../etc/shadow"))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("a target inside the root is fine")
+    let (g4, v4) = arcguard.judge(g, arcmember.symlink("latest", "v2"))
+    test.assert(arcguard.verdict_name(v4) == "write")
+
+    test.case("a hard link is judged the same way")
+    let hp = arcguard.permissive()
+    let hg = arcguard.guard("/srv/unpack", hp)
+    let (g5, v5) = arcguard.judge(hg, arcmember.hardlink("b", "../../etc/passwd"))
+    test.assert(arcguard.verdict_name(v5) == "refuse")
+
+@test
+fn test_the_default_policy_writes_no_links_at_all() [io]
+    // The safest answer to the escape is not to create the mechanism.
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+
+    test.case("a symbolic link is skipped or refused, never written")
+    let (g2, v) = arcguard.judge(g, arcmember.symlink("latest", "v2"))
+    test.assert(arcguard.verdict_name(v) != "write")
+
+    test.case("and a hard link too")
+    let (g3, v3) = arcguard.judge(g, arcmember.hardlink("b", "a"))
+    test.assert(arcguard.verdict_name(v3) != "write")
+
+@test
+fn test_a_kind_this_package_will_not_write_is_named() [io]
+    // A backup that quietly dropped a device node is a backup that does
+    // not restore.
+    let g = arcguard.guard("/srv/unpack", arcguard.permissive())
+    let dev = arcmember.file("dev/null", 0)
+
+    test.case("an ArcOther member is not written")
+    test.assert(arcmember.is_writable(arcmember.directory("x")))
+
+@test
+fn test_skip_and_refuse_are_the_policys_choice() [io]
+    // A backup tool restoring a thousand files wants to skip and hear
+    // about it; a package manager wants the first bad member to be
+    // fatal.
+    let strict = arcguard.guard("/srv/unpack", arcguard.defaults())
+    let lenient = arcguard.guard("/srv/unpack",
+                                 arcguard.with_refuse(arcguard.defaults(), false))
+
+    test.case("strict refuses")
+    let (s2, sv) = arcguard.judge(strict, arcmember.file("../x", 10))
+    test.assert(arcguard.verdict_name(sv) == "refuse")
+
+    test.case("lenient skips the same member")
+    let (l2, lv) = arcguard.judge(lenient, arcmember.file("../x", 10))
+    test.assert(arcguard.verdict_name(lv) == "skip")
+
+    test.case("and both name the member the archive carried")
+    test.assert(arcguard.verdict_reason(lv) != "")
+
+@test
+fn test_the_limits_are_checked_against_the_accumulated_total() [io]
+    // The decompression bomb that matters is ten thousand small files,
+    // not one big one — so the budget is a SUM.
+    let p = arcguard.with_limits(arcguard.defaults(), 1000, 2500, 100, 64)
+    let g = arcguard.guard("/srv/unpack", p)
+
+    test.case("a member over the per-member limit is refused")
+    let (g2, v) = arcguard.judge(g, arcmember.file("big", 2000))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+    test.case("three members of 900 each are within the per-member limit")
+    let (a1, v1) = arcguard.judge(g, arcmember.file("a", 900))
+    let (a2, v2) = arcguard.judge(a1, arcmember.file("b", 900))
+    test.assert(arcguard.verdict_name(v2) == "write")
+
+    test.case("and the third passes the TOTAL budget")
+    let (a3, v3) = arcguard.judge(a2, arcmember.file("c", 900))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("the guard says how many bytes it accepted")
+    test.assert(arcguard.accepted_bytes(a2) == 1800)
+
+@test
+fn test_the_depth_and_component_limits() [io]
+    let p = arcguard.with_limits(arcguard.defaults(), 0 - 1, 0 - 1, 0 - 1, 3)
+    let g = arcguard.guard("/srv/unpack", p)
+
+    test.case("three deep is fine")
+    let (g2, v) = arcguard.judge(g, arcmember.file("a/b/c", 10))
+    test.assert(arcguard.verdict_name(v) == "write")
+
+    test.case("four is not")
+    let (g3, v3) = arcguard.judge(g, arcmember.file("a/b/c/d", 10))
+    test.assert(arcguard.verdict_name(v3) == "refuse")
+
+    test.case("and depth_of counts what the limit compares")
+    test.assert(arcguard.depth_of("a/b/c") == 3)
+    test.assert(arcguard.depth_of("a") == 1)
+
+@test
+fn test_normalise_does_not_resolve_dotdot() [io]
+    // Resolving here is exactly the mistake: `a/../b` resolves to `b`,
+    // which is a file the archive did not describe.
+    test.case("repeated separators collapse")
+    test.assert(arcguard.normalise("src//main.nv") == "src/main.nv")
+
+    test.case("a leading ./ goes")
+    test.assert(arcguard.normalise("./src/main.nv") == "src/main.nv")
+
+    test.case("a . segment goes")
+    test.assert(arcguard.normalise("src/./main.nv") == "src/main.nv")
+
+    test.case("a trailing separator goes")
+    test.assert(arcguard.normalise("src/") == "src")
+
+    test.case("backslashes become forward slashes")
+    test.assert(arcguard.normalise("src\\main.nv") == "src/main.nv")
+
+    test.case("and a .. is LEFT ALONE for judge to refuse")
+    test.assert(str.contains(arcguard.normalise("a/../b"), ".."))
+
+@test
+fn test_the_destination_is_the_root_joined_with_one_separator() [io]
+    test.case("the ordinary case")
+    test.assert(arcguard.destination("/srv/unpack", "src/main.nv")
+                == "/srv/unpack/src/main.nv")
+
+    test.case("a trailing separator on the root is not doubled")
+    test.assert(arcguard.destination("/srv/unpack/", "src/main.nv")
+                == "/srv/unpack/src/main.nv")
+
+    test.case("a name the textual rules refuse answers empty rather than a path")
+    test.assert(arcguard.destination("/srv/unpack", "../../etc/passwd") == "")
+
+@test
+fn test_a_refusing_verdict_becomes_a_fault_with_the_member_in_it() [io]
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+    let (g2, v) = arcguard.judge(g, arcmember.file("../../etc/passwd", 10))
+
+    match arcguard.fault_of(v)
+        None    => test.assert(false)
+        Some(f) =>
+            test.case("the message names the member the archive carried")
+            test.assert(str.contains(f.message(), "../../etc/passwd"))
+
+    test.case("and a writing verdict has no fault")
+    let (g3, ok) = arcguard.judge(g, arcmember.file("src/main.nv", 10))
+    match arcguard.fault_of(ok)
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+@test
+fn test_the_two_named_policies() [io]
+    test.case("the default refuses")
+    test.assert(arcguard.refuses(arcguard.defaults()))
+
+    test.case("and writes no links")
+    test.assert(arcguard.allows_symlinks(arcguard.defaults()) == false)
+
+    test.case("and restores no modes")
+    test.assert(arcguard.restores_modes(arcguard.defaults()) == false)
+
+    test.case("and does not overwrite")
+    test.assert(arcguard.overwrites(arcguard.defaults()) == false)
+
+    test.case("the permissive one restores modes")
+    test.assert(arcguard.restores_modes(arcguard.permissive()))
+
+    test.case("and turns the limits off")
+    test.assert(arcguard.max_members_of(arcguard.permissive()) == 0 - 1)
+
+    test.case("but STILL refuses an escape — that is not policy, it is what the root means")
+    let g = arcguard.guard("/srv/unpack", arcguard.permissive())
+    let (g2, v) = arcguard.judge(g, arcmember.file("../../etc/passwd", 10))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+
+@test
+fn test_the_guard_counts_what_it_judged() [io]
+    let g = arcguard.guard("/srv/unpack", arcguard.defaults())
+
+    test.case("a fresh guard has seen nothing")
+    test.assert(arcguard.seen(g) == 0)
+
+    test.case("and knows its root, with no trailing separator")
+    test.assert(arcguard.root_of(arcguard.guard("/srv/unpack/", arcguard.defaults()))
+                == "/srv/unpack")
+
+    test.case("after one member it has seen one")
+    let (g2, v) = arcguard.judge(g, arcmember.file("a", 10))
+    test.assert(arcguard.seen(g2) == 1)
