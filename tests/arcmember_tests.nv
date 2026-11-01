@@ -1,0 +1,142 @@
+// arcmember_tests.nv — the mapping between both containers and the one
+// description of a member, in both directions.
+
+use std.test
+use arcmember
+use tarheader
+use tarread
+use zipentry
+use zipread
+
+fn kind_of_tar(k: TarEntryKind) -> Str
+    let h = TarHeader { path: "n", mode: 420, uid: 0, gid: 0, size: 0, mtime: 5, kind: k, link: "t",
+                        uname: "", gname: "", devmajor: 0, devminor: 0 }
+    arcmember.kind_name(arcmember.kind_of(arcmember.of_tar_entry(TarEntry { header: h, block: 0, records: [], format: PaxFormat })))
+
+@test
+fn test_every_tar_kind_has_a_member_kind() [io]
+    test.assert(kind_of_tar(TarFile) == "file")
+    test.assert(kind_of_tar(TarDirectory) == "directory")
+    test.assert(kind_of_tar(TarSymlink) == "symlink")
+    test.assert(kind_of_tar(TarHardLink) == "hardlink")
+    test.assert(kind_of_tar(TarCharDevice) == "other")
+    test.assert(kind_of_tar(TarBlockDevice) == "other")
+    test.assert(kind_of_tar(TarFifo) == "other")
+    test.assert(kind_of_tar(TarUnknown(83)) == "other")
+
+@test
+fn test_a_tar_entry_keeps_what_the_header_said() [io]
+    let h = TarHeader { path: "src/a.txt", mode: 493, uid: 1, gid: 2, size: 77, mtime: 1500000000,
+                        kind: TarFile, link: "", uname: "u", gname: "g", devmajor: 0, devminor: 0 }
+    let m = arcmember.of_tar_entry(TarEntry { header: h, block: 4, records: [], format: PaxFormat })
+    test.assert(arcmember.name_of(m) == "src/a.txt")
+    test.assert(arcmember.size_of(m) == 77)
+    test.assert(arcmember.packed_size_of(m) == 77)
+    test.assert(arcmember.mode_of(m) == 493)
+    test.assert(arcmember.mtime_of(m) == 1500000000)
+    test.assert(arcmember.raw_kind_of(m) == 48)
+
+fn zip_member(e: ZipEntry) -> ArcMember
+    arcmember.of_zip_entry(e)
+
+@test
+fn test_a_zip_entry_maps_kind_mode_and_time() [io]
+    let plain = zipentry.stored_entry("a.txt", 10, 0)
+    test.assert(arcmember.mode_of(zip_member(plain)) == -1)
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(plain))) == "file")
+    test.assert(arcmember.mtime_of(zip_member(plain)) == 315532800)
+    let exec = zipentry.with_unix_mode(plain, 0o755)
+    test.assert(arcmember.mode_of(zip_member(exec)) == 0o755)
+    let dir = zipentry.with_unix_mode(zipentry.stored_entry("d/", 0, 0), 0o750)
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(dir))) == "directory")
+    let by_name = zipentry.stored_entry("only-a-slash/", 0, 0)
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(by_name))) == "directory")
+    test.assert(arcmember.raw_kind_of(zip_member(plain)) == 0)
+    test.assert(arcmember.packed_size_of(zip_member(zipentry.deflated_entry("z", 100, 40, 0))) == 40)
+
+fn with_type_bits(e: ZipEntry, bits: Int) -> ZipEntry
+    ZipEntry { name: e.name, method: e.method, crc32: e.crc32, compressed_size: e.compressed_size,
+               uncompressed_size: e.uncompressed_size, local_offset: 0, dos_time: e.dos_time,
+               extra: e.extra, comment: "", external_attrs: (bits | 0o644) << 16, flags: 0 }
+
+@test
+fn test_the_file_type_bits_of_a_zip_entry_pick_the_kind() [io]
+    let base = zipentry.stored_entry("x", 1, 0)
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(with_type_bits(base, 0o120000)))) == "symlink")
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(with_type_bits(base, 0o040000)))) == "directory")
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(with_type_bits(base, 0o100000)))) == "file")
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(with_type_bits(base, 0o010000)))) == "other")
+    test.assert(arcmember.is_writable(zip_member(with_type_bits(base, 0o010000))) == false)
+
+@test
+fn test_dos_time_is_read_as_utc() [io]
+    let e = zipentry.with_dos_time(zipentry.stored_entry("a", 0, 0), zipread.dos_time_of(2026, 11, 1, 15, 30, 44))
+    test.assert(arcmember.mtime_of(zip_member(e)) == 1793547044)
+    let leap = zipentry.with_dos_time(zipentry.stored_entry("a", 0, 0), zipread.dos_time_of(2024, 2, 29, 23, 59, 58))
+    test.assert(arcmember.mtime_of(zip_member(leap)) == 1709251198)
+    let last = zipentry.with_dos_time(zipentry.stored_entry("a", 0, 0), zipread.dos_time_of(2107, 12, 31, 23, 59, 58))
+    test.assert(arcmember.mtime_of(zip_member(last)) == 4354819198)
+
+@test
+fn test_a_unix_time_goes_to_dos_and_back() [io]
+    for t in [315532800, 1000000000, 1709251198, 1793547044, 2000000000, 4354819198]
+        let m = arcmember.to_zip_entry(arcmember.with_mtime(arcmember.file("a", 0), t), 0)
+        test.assert(arcmember.mtime_of(zip_member(m)) == t)
+    test.case("a time before 1980 is the earliest DOS time")
+    let early = arcmember.to_zip_entry(arcmember.with_mtime(arcmember.file("a", 0), 100), 0)
+    test.assert(arcmember.mtime_of(zip_member(early)) == 315532800)
+    test.case("an odd second is rounded down by the format")
+    let odd = arcmember.to_zip_entry(arcmember.with_mtime(arcmember.file("a", 0), 1000000001), 0)
+    test.assert(arcmember.mtime_of(zip_member(odd)) == 1000000000)
+
+@test
+fn test_a_member_becomes_a_zip_entry() [io]
+    let f = arcmember.to_zip_entry(arcmember.with_mode(arcmember.file("a.txt", 12), 0o640), 99)
+    test.assert(f.crc32 == 99)
+    test.assert(f.uncompressed_size == 12)
+    test.assert(zipentry.unix_mode(f) == Some(0o640))
+    let d = arcmember.to_zip_entry(arcmember.directory("src"), 0)
+    test.assert(d.name == "src/")
+    test.assert(zipentry.is_directory(d))
+    let d2 = arcmember.to_zip_entry(arcmember.with_mode(arcmember.directory("src/"), 0o700), 0)
+    test.assert(d2.name == "src/")
+    test.assert(zipentry.unix_mode(d2) == Some(0o700))
+    let l = arcmember.to_zip_entry(arcmember.with_mode(arcmember.symlink("lnk", "target"), 0o777), 5)
+    test.assert(l.uncompressed_size == 6)
+    test.assert(arcmember.kind_name(arcmember.kind_of(zip_member(l))) == "symlink")
+    let l2 = arcmember.to_zip_entry(arcmember.symlink("lnk", "t"), 5)
+    test.assert(zipentry.unix_mode(l2) == Some(0o777))
+
+@test
+fn test_a_member_becomes_a_tar_header() [io]
+    let f = arcmember.to_tar_header(arcmember.with_mtime(arcmember.with_mode(arcmember.file("a.txt", 12), 0o600), 77))
+    test.assert(f.size == 12)
+    test.assert(f.mode == 0o600)
+    test.assert(f.mtime == 77)
+    let d = arcmember.to_tar_header(arcmember.directory("src"))
+    test.assert(d.path == "src/")
+    test.assert(tarheader.kind_byte(d.kind) == 53)
+    let s = arcmember.to_tar_header(arcmember.symlink("l", "t"))
+    test.assert(s.link == "t")
+    test.assert(tarheader.kind_byte(s.kind) == 50)
+    let h = arcmember.to_tar_header(arcmember.hardlink("h", "t"))
+    test.assert(tarheader.kind_byte(h.kind) == 49)
+    test.assert(h.link == "t")
+    test.assert(arcmember.to_tar_header(arcmember.file("u", -1)).size == 0)
+    test.assert(arcmember.to_tar_header(arcmember.file("u", 5)).mtime == 0)
+
+@test
+fn test_an_unwritable_member_keeps_its_type_byte_in_a_header() [io]
+    let other = ArcMember { name: "pipe", kind: ArcOther, size: 0, packed_size: -1, mode: -1, mtime: -1,
+                            link_target: "", raw_kind: 54 }
+    test.assert(tarheader.kind_byte(arcmember.to_tar_header(other).kind) == 54)
+    let nameless = ArcMember { name: "x", kind: ArcOther, size: 0, packed_size: -1, mode: -1, mtime: -1,
+                               link_target: "", raw_kind: -1 }
+    test.assert(tarheader.kind_byte(arcmember.to_tar_header(nameless).kind) == 48)
+    test.assert(arcmember.has_data(other) == false)
+    test.assert(arcmember.is_writable(other) == false)
+
+@test
+fn test_a_time_dos_cannot_say_is_the_nearest_it_can() [io]
+    let late = arcmember.to_zip_entry(arcmember.with_mtime(arcmember.file("a", 0), 7258118400), 0)
+    test.assert(arcmember.mtime_of(zip_member(late)) == 4354819198)
