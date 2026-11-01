@@ -1,0 +1,541 @@
+// arcpipe_tests.nv — the reading and writing pipelines over bytes: every
+// format, every way the chunks can fall, and every way a stream can end.
+
+use std.test
+use arcerr
+use arcfmt
+use arclist
+use arcmember
+use arcpack
+use arcpump
+use arcread
+use arcguard
+use arcwrite
+use deflate
+use flate
+use flatecheck
+use zipentry
+use zipwrite
+
+fn fmt(c: ArcContainer, k: ArcCodec) -> ArcFormat
+    match arcfmt.format(c, k)
+        Ok(f)  => f
+        Err(e) =>
+            test.fail(e.message())
+            ArcFormat { container: ArcTar, codec: ArcStore }
+
+fn all_formats() -> [ArcFormat]
+    [fmt(ArcTar, ArcStore), fmt(ArcTar, ArcGzip), fmt(ArcTar, ArcZstd), fmt(ArcTar, ArcLz4),
+     fmt(ArcZip, ArcStore)]
+
+fn text(n: Int) -> Bytes
+    bytes.from_str(str.repeat("a line of text that compresses well\n", n))
+
+fn noise(n: Int) -> Bytes
+    var b = bytes.zeros(n)
+    var x = 12345
+    for i in 0..n
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        bytes.set_u8(b, i, (x >> 16) & 255)
+    b
+
+fn members() -> [ArcMember]
+    [arcmember.directory("proj"), arcmember.file("proj/notes.txt", 0), arcmember.file("proj/noise.bin", 0),
+     arcmember.symlink("proj/latest", "notes.txt"), arcmember.file("proj/empty", 0),
+     arcmember.with_mode(arcmember.file("proj/run.sh", 0), 0o755)]
+
+fn contents() -> [Bytes]
+    [bytes.zeros(0),
+        text(300),
+        noise(5000),
+        bytes.zeros(0),
+        bytes.zeros(0),
+        bytes.from_str("#!/bin/sh\n")]
+
+fn built(f: ArcFormat, o: ArcOptions) -> Bytes
+    match arcwrite.build(f, members(), contents(), o)
+        Ok(b)  => b
+        Err(e) =>
+            test.fail("${arcfmt.format_name(f)}: ${e.message()}")
+            bytes.zeros(0)
+
+// The events a pump gives for an archive pushed in pieces of `step`.
+fn events_of(data: Bytes, step: Int) -> (ArcPump, [ArcEvent])
+    var p = arcpump.pump(None)
+    var out: [ArcEvent] = []
+    var at = 0
+    while at < bytes.len(data)
+        var stop = at + step
+        if stop > bytes.len(data)
+            stop = bytes.len(data)
+        let (next, evs) = arcpump.push(p, bytes.slice(data, at, stop))
+        p = next
+        list.append(out, evs)
+        at = stop
+    let (done, evs) = arcpump.end(p)
+    list.append(out, evs)
+    (done, out)
+
+// A pipeline's answer reduced to lines: each member and the bytes it held.
+fn summary(events: [ArcEvent]) -> [Str]
+    var out: [Str] = []
+    var held: [Bytes] = []
+    var name = ""
+    for ev in events
+        match ev
+            ArcMemberStart(m) =>
+                name = "${arcmember.kind_name(m.kind)} ${m.name}"
+                held = []
+            ArcMemberData(c)  => list.push(held, bytes.clone(c))
+            ArcMemberEnd      =>
+                let all = bytes.concat(held)
+                list.push(out, "${name} ${bytes.len(all)} ${flatecheck.crc32_of(all)}")
+    out
+
+@test
+fn test_every_format_reads_back_what_it_was_built_from() [io]
+    let want = summary(events_of(built(fmt(ArcTar, ArcStore), arcwrite.options()), 100000).1)
+    test.assert(list.len(want) == 6)
+    for f in all_formats()
+        let data = built(f, arcwrite.options())
+        for step in [1, 511, 4096, 1000000]
+            let (p, evs) = events_of(data, step)
+            test.assert(arcpump.failure(p) == None)
+            test.assert(arcpump.is_done(p))
+            test.assert(arcpump.consumed(p) == bytes.len(data))
+            test.assert(summary(evs) == want)
+            match arcpump.format_of(p)
+                Some(found) => test.assert(found == f)
+                None        => test.fail("no format")
+
+@test
+fn test_a_zip_symlink_carries_its_target_in_the_member() [io]
+    let data = built(fmt(ArcZip, ArcStore), arcwrite.options())
+    let (_, evs) = events_of(data, 100000)
+    var found = false
+    for ev in evs
+        match ev
+            ArcMemberStart(m) =>
+                if m.kind == ArcSymlink
+                    found = true
+                    test.assert(m.link_target == "notes.txt")
+            _                 => 0
+    test.assert(found)
+
+@test
+fn test_a_listing_of_every_format_has_the_same_members() [io]
+    for f in all_formats()
+        match arclist.list_bytes(built(f, arcwrite.options()))
+            Ok(l)  =>
+                test.assert(arclist.count(l) == 6)
+                test.assert(arclist.total_size(l) == 300 * 36 + 5000 + 10)
+                test.assert(arcfmt.format_name(arclist.format_of(l)) == arcfmt.format_name(f))
+            Err(e) => test.fail(e.message())
+
+fn read(data: Bytes, name: Str) -> ?Bytes
+    match arcread.read_member_bytes(data, name)
+        Ok(found) => found
+        Err(e)    =>
+            test.fail(e.message())
+            None
+
+@test
+fn test_one_member_is_read_from_every_format() [io]
+    for f in all_formats()
+        let data = built(f, arcwrite.options())
+        test.assert(read(data, "proj/noise.bin") == Some(noise(5000)))
+        test.assert(read(data, "./proj//run.sh") == Some(bytes.from_str("#!/bin/sh\n")))
+        test.assert(read(data, "proj/empty") == Some(bytes.zeros(0)))
+        test.assert(read(data, "proj/missing") == None)
+        test.assert(read(data, "proj") == None)
+
+@test
+fn test_the_options_shape_the_archive() [io]
+    let tar = fmt(ArcTar, ArcStore)
+    let plain = built(tar, arcwrite.options())
+    let prefixed = built(tar, arcwrite.with_prefix(arcwrite.options(), "release-1/"))
+    test.assert(list.contains(summary(events_of(prefixed, 100000).1), "directory release-1/proj/ 0 0"))
+    test.assert(bytes.len(plain) == bytes.len(prefixed))
+    let preserved = arcwrite.with_preserve(arcwrite.options(), true)
+    match arclist.list_bytes(built(tar, preserved))
+        Ok(l)  =>
+            match arclist.member_named(l, "proj/run.sh")
+                Some(m) => test.assert(arcmember.mode_of(m) == 0o755)
+                None    => test.fail("no run.sh")
+        Err(e) => test.fail(e.message())
+    match arclist.list_bytes(built(tar, arcwrite.options()))
+        Ok(l)  =>
+            match arclist.member_named(l, "proj/run.sh")
+                Some(m) => test.assert(arcmember.mode_of(m) == 420)
+                None    => test.fail("no run.sh")
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_zips_entry_codec_and_incompressible_data() [io]
+    let zip = fmt(ArcZip, ArcStore)
+    let stored = built(zip, arcwrite.with_entry_codec(arcwrite.options(), ArcStore))
+    let deflated = built(zip, arcwrite.options())
+    test.assert(bytes.len(deflated) < bytes.len(stored))
+    let always = built(zip, arcwrite.ArcOptions { level: -1, preserve: false, entry_codec: ArcGzip,
+                                                  store_incompressible: false, prefix: "" })
+    test.assert(bytes.len(always) >= bytes.len(deflated))
+    for level in [0, 1, 6, 9]
+        let leveled = built(zip, arcwrite.with_level(arcwrite.options(), level))
+        test.assert(read(leveled, "proj/notes.txt") == Some(text(300)))
+    let tar = fmt(ArcTar, ArcGzip)
+    for level in [0, 9]
+        let leveled = built(tar, arcwrite.with_level(arcwrite.options(), level))
+        test.assert(read(leveled, "proj/notes.txt") == Some(text(300)))
+    let zst = fmt(ArcTar, ArcZstd)
+    for level in [0, 1, 9]
+        let leveled = built(zst, arcwrite.with_level(arcwrite.options(), level))
+        test.assert(read(leveled, "proj/notes.txt") == Some(text(300)))
+
+fn refused_with(r: Result<Bytes, ArcFault>) -> Str
+    match r
+        Ok(_)  => "built"
+        Err(e) => e.message()
+
+@test
+fn test_a_build_is_refused_for_what_it_cannot_make() [io]
+    let o = arcwrite.options()
+    let brotli = fmt(ArcTar, ArcBrotli)
+    test.assert(str.contains(refused_with(arcwrite.build(brotli, members(), contents(), o)), "brotli"))
+    test.assert(str.contains(refused_with(arcwrite.build(fmt(ArcTar, ArcStore), [arcmember.file("a", 1)], [], o)),
+        "byte buffers"))
+    test.assert(str.contains(refused_with(arcwrite.build(fmt(ArcTar, ArcGzip), members(), contents(), arcwrite.with_level(o, 10))),
+        "level"))
+    test.assert(str.contains(refused_with(arcwrite.build(fmt(ArcTar, ArcZstd), members(), contents(), arcwrite.with_level(o, 99))),
+        "level"))
+    let zip = fmt(ArcZip, ArcStore)
+    test.assert(str.contains(refused_with(arcwrite.build(zip, members(), contents(), arcwrite.with_entry_codec(o, ArcZstd))),
+        "stored or deflated"))
+    test.assert(str.contains(refused_with(arcwrite.build(zip, members(), contents(), arcwrite.with_level(o, 10))), "level"))
+
+@test
+fn test_members_that_have_no_place_in_the_format_are_named() [io]
+    let pipe = ArcMember { name: "pipe", kind: ArcOther, size: 0, packed_size: -1, mode: -1, mtime: -1,
+                           link_target: "", raw_kind: 54 }
+    let hard = arcmember.hardlink("h", "a")
+    let zip = fmt(ArcZip, ArcStore)
+    test.assert(str.contains(refused_with(arcwrite.build(zip, [pipe], [bytes.zeros(0)], arcwrite.options())), "pipe"))
+    test.assert(str.contains(refused_with(arcwrite.build(zip, [hard], [bytes.zeros(0)], arcwrite.options())), "hard link"))
+    let tar = fmt(ArcTar, ArcStore)
+    match arcwrite.build(tar,
+        [arcmember.file("a", 1), hard, pipe],
+        [bytes.from_str("x"), bytes.zeros(0), bytes.zeros(0)],
+        arcwrite.options())
+        Ok(b)  =>
+            match arclist.list_bytes(b)
+                Ok(l)  => test.assert(arclist.count(l) == 3)
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+fn packer_for(f: ArcFormat) -> ArcPacker
+    match arcpack.packer(f, arcwrite.options())
+        Ok(p)  => p
+        Err(e) =>
+            test.fail(e.message())
+            packer_for(fmt(ArcTar, ArcStore))
+
+@test
+fn test_the_packer_counts_members_and_checks_sizes() [io]
+    let p = packer_for(fmt(ArcTar, ArcStore))
+    test.assert(arcpack.members_of(p) == 0)
+    match arcpack.begin(p, arcmember.file("a.txt", 4))
+        Ok((started, head)) =>
+            test.assert(bytes.len(head) == 512)
+            let (fed, out) = arcpack.data(started, bytes.from_str("ab"))
+            test.assert(bytes.len(out) == 2)
+            match arcpack.end_member(fed)
+                Err(f) => test.assert(arcerr.is_archive_fault(f))
+                Ok(_)  => test.fail("a short member was accepted")
+        Err(e)              => test.fail(e.message())
+    match arcpack.begin(p, arcmember.file("a.txt", 2))
+        Ok((started, _)) =>
+            let (fed, _) = arcpack.data(started, bytes.from_str("ab"))
+            match arcpack.end_member(fed)
+                Ok((done, pad)) =>
+                    test.assert(bytes.len(pad) == 510)
+                    test.assert(arcpack.members_of(done) == 1)
+                Err(e)          => test.fail(e.message())
+        Err(e)           => test.fail(e.message())
+
+@test
+fn test_a_long_path_travels_in_an_extended_header() [io]
+    let long = str.repeat("long-directory-name/", 14) + "file.txt"
+    match arcwrite.build(fmt(ArcTar, ArcStore), [arcmember.file(long, 1)], [bytes.from_str("x")], arcwrite.options())
+        Ok(b)  => test.assert(read(b, long) == Some(bytes.from_str("x")))
+        Err(e) => test.fail(e.message())
+
+fn mid_stream(data: Bytes, cut: Int) -> Str
+    let (p, _) = events_of(bytes.slice(data, 0, cut), 4096)
+    match arcpump.failure(p)
+        Some(f) => f.message()
+        None    => "complete"
+
+@test
+fn test_a_stream_cut_short_is_truncated_for_every_codec() [io]
+    for f in [fmt(ArcTar, ArcStore), fmt(ArcTar, ArcGzip), fmt(ArcTar, ArcZstd), fmt(ArcTar, ArcLz4)]
+        let data = built(f, arcwrite.options())
+        let half = bytes.len(data) / 2
+        let said = mid_stream(data, half)
+        test.assert(said != "complete")
+        test.assert(str.contains(said, "ends in the middle") or str.contains(said, "damaged"))
+
+@test
+fn test_a_stream_cut_inside_a_zip_is_refused() [io]
+    let data = built(fmt(ArcZip, ArcStore), arcwrite.options())
+    test.assert(mid_stream(data, bytes.len(data) - 5) != "complete")
+    test.assert(str.contains(mid_stream(data, 30), "not an archive"))
+
+fn flip(data: Bytes, at: Int) -> Bytes
+    var copy = bytes.clone(data)
+    bytes.set_u8(copy, at, (bytes.byte_at(copy, at) ?? 0) ^ 255)
+    copy
+
+@test
+fn test_damage_inside_a_compressed_tar_is_corruption() [io]
+    let gz = built(fmt(ArcTar, ArcGzip), arcwrite.options())
+    test.assert(mid_stream(flip(gz, bytes.len(gz) / 3), bytes.len(gz)) != "complete")
+    for f in [fmt(ArcTar, ArcZstd), fmt(ArcTar, ArcLz4)]
+        let data = built(f, arcwrite.options())
+        test.assert(mid_stream(flip(data, 4), bytes.len(data)) != "complete")
+        test.assert(mid_stream(flip(data, 5), bytes.len(data)) != "complete")
+
+@test
+fn test_damage_in_a_tar_is_placed_in_the_member() [io]
+    let data = built(fmt(ArcTar, ArcStore), arcwrite.options())
+    let said = mid_stream(flip(data, 512 + 7), bytes.len(data))
+    test.assert(str.contains(said, "damaged at byte"))
+    test.case("a first block that is no header means it was never a tar")
+    test.assert(str.contains(mid_stream(noise(2000), 2000), "not an archive"))
+
+@test
+fn test_a_zip_with_a_damaged_entry_is_named() [io]
+    let data = built(fmt(ArcZip, ArcStore), arcwrite.with_entry_codec(arcwrite.options(), ArcStore))
+    test.assert(str.contains(mid_stream(flip(data, 82), bytes.len(data)), "proj/notes.txt"))
+
+@test
+fn test_a_pump_that_has_failed_or_finished_answers_nothing() [io]
+    let (failed, _) = events_of(noise(2000), 700)
+    let (still, evs) = arcpump.push(failed, bytes.from_str("more"))
+    test.assert(list.len(evs) == 0)
+    test.assert(arcpump.failure(still) != None)
+    let (again, more) = arcpump.end(still)
+    test.assert(list.len(more) == 0)
+    test.assert(arcpump.is_done(again) == false)
+    let (done, _) = events_of(built(fmt(ArcTar, ArcStore), arcwrite.options()), 100000)
+    let (after, none) = arcpump.push(done, bytes.from_str("trailing"))
+    test.assert(list.len(none) == 0)
+    test.assert(arcpump.is_done(after))
+    let (end2, none2) = arcpump.end(after)
+    test.assert(list.len(none2) == 0)
+    test.assert(arcpump.is_done(end2))
+
+@test
+fn test_the_hint_answers_for_what_has_no_magic() [io]
+    let (p, _) = events_of(noise(2000), 700)
+    test.assert(arcpump.format_of(p) == None)
+    var q = arcpump.pump(Some(fmt(ArcTar, ArcBrotli)))
+    let (next, _) = arcpump.push(q, noise(1024))
+    match arcpump.failure(next)
+        Some(ArcCodecUnavailable(c)) => test.assert(arcfmt.codec_name(c) == "brotli")
+        _                            => test.fail("brotli was not named")
+    q = arcpump.pump(None)
+    let (empty, _) = arcpump.end(q)
+    match arcpump.failure(empty)
+        Some(ArcNotAnArchive(_)) => test.assert(true)
+        _                        => test.fail("an empty stream was not refused")
+
+@test
+fn test_a_short_archive_is_decided_at_its_end() [io]
+    let zip = built(fmt(ArcZip, ArcStore), arcwrite.with_entry_codec(arcwrite.options(), ArcStore))
+    test.assert(bytes.len(zip) > 512)
+    let empty_zip = zipwrite.finish(zipwrite.writer())
+    match empty_zip
+        Ok(b)  =>
+            let (p, evs) = events_of(b, 100)
+            test.assert(arcpump.is_done(p))
+            test.assert(list.len(evs) == 0)
+        Err(e) => test.fail(e.message())
+    let (gz, _) = events_of(built(fmt(ArcTar, ArcGzip), arcwrite.options()), 3)
+    test.assert(arcpump.is_done(gz))
+
+@test
+fn test_a_zip_entry_the_build_cannot_decode_is_named() [io]
+    let e = ZipEntry { name: "a.bz2", method: ZipUnsupported(12), crc32: 0, compressed_size: 1,
+                       uncompressed_size: 1, local_offset: 0, dos_time: 2162688, extra: bytes.zeros(0),
+                       comment: "", external_attrs: 0, flags: 0 }
+    match zipwrite.add_raw(zipwrite.writer(), e, bytes.from_str("x"))
+        Ok((w, b)) =>
+            match zipwrite.finish(w)
+                Ok(tail) =>
+                    let (p, _) = events_of(bytes.concat([b, tail]), 100)
+                    match arcpump.failure(p)
+                        Some(ArcUnwritableKind(n, _)) => test.assert(n == "a.bz2")
+                        _                             => test.fail("the method was not named")
+                Err(x)   => test.fail(x.message())
+        Err(x)     => test.fail(x.message())
+    let secret = ZipEntry { name: "s", method: ZipStored, crc32: 0, compressed_size: 1,
+                            uncompressed_size: 1, local_offset: 0, dos_time: 2162688, extra: bytes.zeros(0),
+                            comment: "", external_attrs: 0, flags: 1 }
+    match zipwrite.add_raw(zipwrite.writer(), secret, bytes.from_str("x"))
+        Ok((w, b)) =>
+            match zipwrite.finish(w)
+                Ok(tail) =>
+                    let (p, _) = events_of(bytes.concat([b, tail]), 100)
+                    match arcpump.failure(p)
+                        Some(ArcUnwritableKind(n, _)) => test.assert(n == "s")
+                        _                             => test.fail("encryption was not named")
+                Err(x)   => test.fail(x.message())
+        Err(x)     => test.fail(x.message())
+
+@test
+fn test_the_packer_refuses_what_is_out_of_order() [io]
+    let tar = packer_for(fmt(ArcTar, ArcStore))
+    test.case("a second member before the first has ended")
+    match arcpack.begin(tar, arcmember.file("a", 1))
+        Ok((started, _)) =>
+            match arcpack.begin(started, arcmember.file("b", 1))
+                Err(f) => test.assert(arcerr.is_archive_fault(f))
+                Ok(_)  => test.fail("two open members")
+            test.case("the end of the archive with a member open")
+            match arcpack.finish(started)
+                Err(f) => test.assert(arcerr.is_archive_fault(f))
+                Ok(_)  => test.fail("an archive ended inside a member")
+        Err(e)           => test.fail(e.message())
+    test.case("ending a member that was never begun")
+    match arcpack.end_member(tar)
+        Ok((_, pad)) => test.assert(bytes.len(pad) == 0)
+        Err(e)       => test.fail(e.message())
+    match arcpack.end_member(packer_for(fmt(ArcZip, ArcStore)))
+        Ok((_, pad)) => test.assert(bytes.len(pad) == 0)
+        Err(e)       => test.fail(e.message())
+
+@test
+fn test_a_zip_entry_the_zip_writer_refuses_is_a_fault() [io]
+    let zip = packer_for(fmt(ArcZip, ArcStore))
+    match arcpack.begin(zip, arcmember.file(str.repeat("n", 70000), 1))
+        Ok((started, _)) =>
+            let (fed, _) = arcpack.data(started, bytes.from_str("x"))
+            match arcpack.end_member(fed)
+                Err(f) => test.assert(arcerr.is_archive_fault(f))
+                Ok(_)  => test.fail("a 70000-byte name was written")
+        Err(e)           => test.fail(e.message())
+
+@test
+fn test_a_zip_empty_file_and_an_empty_archive() [io]
+    let zip = fmt(ArcZip, ArcStore)
+    match arcwrite.build(zip, [arcmember.file("e", 0)], [bytes.zeros(0)], arcwrite.options())
+        Ok(b)  => test.assert(read(b, "e") == Some(bytes.zeros(0)))
+        Err(e) => test.fail(e.message())
+    match arcwrite.build(fmt(ArcTar, ArcGzip), [], [], arcwrite.options())
+        Ok(b)  =>
+            match arclist.list_bytes(b)
+                Ok(l)  => test.assert(arclist.count(l) == 0)
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+// The offset of the first occurrence of a four-byte signature.
+fn find_sig(data: Bytes, sig: Int) -> Int
+    bytes.find(data, bytes.u32_be(sig), 0) ?? -1
+
+fn zip_with(edit: Int, at: Int, value: Int, width: Int) -> Bytes
+    var data = bytes.clone(built(fmt(ArcZip, ArcStore), arcwrite.with_entry_codec(arcwrite.options(), ArcStore)))
+    let base = bytes.rfind(data, bytes.u32_be(edit)) ?? 0
+    if width == 4
+        bytes.set_u32_le(data, base + at, value)
+    else
+        bytes.set_u16_le(data, base + at, value)
+    data
+
+fn fault_of(data: Bytes) -> Str
+    let (p, _) = events_of(data, 100000)
+    match arcpump.failure(p)
+        Some(f) => f.message()
+        None    => "complete"
+
+@test
+fn test_a_zip_whose_directory_lies_is_refused_by_what_is_wrong() [io]
+    test.case("a local header offset past the end of the archive")
+    test.assert(str.contains(fault_of(zip_with(0x504b0102, 42, 2000000000, 4)), "damaged"))
+    test.case("a local header offset that lands on something else")
+    test.assert(str.contains(fault_of(zip_with(0x504b0102, 42, 7, 4)), "damaged"))
+    test.case("a compressed size that runs past the end")
+    test.assert(str.contains(fault_of(zip_with(0x504b0102, 20, 90000000, 4)), "ends in the middle"))
+    test.case("an entry count the directory is too small for")
+    test.assert(str.contains(fault_of(zip_with(0x504b0506, 10, 60000, 2)), "ends in the middle"))
+    test.case("the signature of a zip and nothing after it")
+    test.assert(str.contains(fault_of(bytes.concat([bytes.u32_be(0x504b0304), noise(600)])), "not an archive"))
+
+@test
+fn test_a_tar_with_a_bad_first_block_was_never_a_tar() [io]
+    let good = built(fmt(ArcTar, ArcStore), arcwrite.options())
+    test.assert(str.contains(fault_of(flip(good, 3)), "not an archive"))
+    let (p, _) = events_of_hint(bytes.from_str("ustar"))
+    test.assert(str.contains(fault_text(p), "not an archive"))
+    test.case("a header cut short later on is a truncation")
+    test.assert(str.contains(fault_of(bytes.slice(good, 0, 512 + 200)), "ends in the middle"))
+
+fn events_of_hint(data: Bytes) -> (ArcPump, [ArcEvent])
+    let (p, evs) = arcpump.push(arcpump.pump(Some(fmt(ArcTar, ArcStore))), data)
+    let (done, more) = arcpump.end(p)
+    list.append(evs[:], more)
+    (done, evs)
+
+fn fault_text(p: ArcPump) -> Str
+    match arcpump.failure(p)
+        Some(f) => f.message()
+        None    => "complete"
+
+@test
+fn test_a_strict_extraction_names_a_zip_entry_it_cannot_decode() [io, fs]
+    let e = ZipEntry { name: "a.bz2", method: ZipUnsupported(12), crc32: 0, compressed_size: 1,
+                       uncompressed_size: 1, local_offset: 0, dos_time: 2162688, extra: bytes.zeros(0),
+                       comment: "", external_attrs: 0, flags: 0 }
+    match zipwrite.add_raw(zipwrite.writer(), e, bytes.from_str("x"))
+        Ok((w, b)) =>
+            match zipwrite.finish(w)
+                Ok(tail) =>
+                    let archive = bytes.concat([b, tail])
+                    let strict = arcread.extract_bytes(archive, fs.temp_dir(), arcguard.defaults())
+                    match strict
+                        Err(ArcUnwritableKind(n, _)) => test.assert(n == "a.bz2")
+                        _                            => test.fail("the method was not named")
+                    match arcread.extract_bytes(archive, fs.temp_dir(), arcguard.with_refuse(arcguard.defaults(), false))
+                        Ok(r)  => test.assert(arcread.stopped_early(r))
+                        Err(x) => test.fail(x.message())
+                Err(x)   => test.fail(x.message())
+        Err(x)     => test.fail(x.message())
+
+@test
+fn test_a_broken_zip_is_refused_when_one_member_is_asked_for() [io]
+    let broken = bytes.concat([bytes.u32_be(0x504b0304), noise(600)])
+    match arcread.read_member_bytes(broken, "x")
+        Err(ArcNotAnArchive(_)) => test.assert(true)
+        _                       => test.fail("a broken zip held a member")
+
+@test
+fn test_a_compressed_tar_whose_first_block_is_damaged_was_never_a_tar() [io]
+    var tar = bytes.clone(built(fmt(ArcTar, ArcStore), arcwrite.options()))
+    bytes.set_u8(tar, 3, 'Z')
+    let packed = deflate.compress(tar, GzipWrapped, flate.balanced())
+    test.assert(str.contains(fault_of(packed), "not an archive"))
+
+@test
+fn test_one_zip_member_is_found_by_its_normalised_name_and_the_last_wins() [io]
+    let ms = [arcmember.file("dup.txt", 3), arcmember.file("other.txt", 1), arcmember.file("dup.txt", 4)]
+    let data = [bytes.from_str("old"), bytes.from_str("x"), bytes.from_str("newer")]
+    match arcwrite.build(fmt(ArcZip, ArcStore), ms, data, arcwrite.options())
+        Ok(b)  =>
+            match arcpump.zip_member_bytes(b, "./dup.txt")
+                Ok(found) => test.assert(found == Some(bytes.from_str("newer")))
+                Err(e)    => test.fail(e.message())
+            match arcpump.zip_member_bytes(b, "nothing")
+                Ok(found) => test.assert(found == None)
+                Err(e)    => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match arcpump.zip_member_bytes(bytes.from_str("not a zip"), "x")
+        Err(ArcNotAnArchive(_)) => test.assert(true)
+        _                       => test.fail("text held a zip member")

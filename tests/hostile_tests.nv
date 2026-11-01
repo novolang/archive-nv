@@ -1,0 +1,275 @@
+// hostile_tests.nv — archives built to escape, and what the extraction
+// does with them.
+//
+// Python's `tarfile` and `zipfile` write the names and the link targets
+// the system tools refuse to.  Every extraction here runs under a root
+// inside a fresh temporary directory, and every assertion about an escape
+// looks outside the root.
+
+use std.test
+use arcerr
+use arcguard
+use arcread
+
+fn status(cmd: Str) -> Int [io]
+    let (_, code) = process.run(cmd)
+    code
+
+fn have_python() -> Bool
+    status("command -v python3 > /dev/null 2>&1") == 0
+
+// Run a Python program that builds an archive.  The program is written
+// to a file first so that no quoting is needed.
+fn build(dir: Str, program: Str)
+    let path = "${dir}/build.py"
+    test.assert(fs.write(path, program))
+    test.assert(status("cd ${dir} && python3 -I build.py") == 0)
+
+fn fresh() -> Str
+    let dir = fs.temp_dir()
+    test.assert(fs.mkdir_all("${dir}/root"))
+    dir
+
+fn missing(path: Str) -> Bool
+    not fs.exists(path)
+
+fn extract(dir: Str, name: Str, p: ArcPolicy) -> Result<ArcReport, ArcFault>
+    arcread.extract_file_with("${dir}/${name}", "${dir}/root", p)
+
+fn extract_clean(dir: Str, name: Str) -> Result<ArcReport, ArcFault>
+    let _ = process.run("rm -rf ${dir}/root/*")
+    extract(dir, name, arcguard.defaults())
+
+fn refusal_of(r: Result<ArcReport, ArcFault>) -> Str
+    match r
+        Ok(_)  => ""
+        Err(f) => f.message()
+
+@test
+fn test_a_tar_that_climbs_out_is_refused_and_writes_nothing() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nfor n in ['../escape.txt', '/abs.txt', 'a/../../both.txt', 'ok.txt']:\n    i = tarfile.TarInfo(n); i.size = 2\n    t.addfile(i, io.BytesIO(b'xx'))\nt.close()\n")
+    match extract(dir, "a.tar", arcguard.defaults())
+        Ok(_)  => test.fail("an escaping archive was extracted")
+        Err(f) =>
+            test.assert(arcerr.is_policy_fault(f))
+            test.assert(str.contains(f.message(), "../escape.txt"))
+    test.assert(missing("${dir}/escape.txt"))
+    test.assert(missing("/abs.txt"))
+    test.assert(missing("${dir}/both.txt"))
+    test.assert(list.len(fs.read_dir("${dir}/root")) == 0)
+
+@test
+fn test_a_lenient_policy_skips_the_bad_members_and_says_so() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nfor n in ['../escape.txt', 'ok.txt', '/abs.txt', 'sub/deep.txt']:\n    i = tarfile.TarInfo(n); i.size = 2\n    t.addfile(i, io.BytesIO(b'xx'))\nt.close()\n")
+    match extract(dir, "a.tar", arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 2)
+            test.assert(arcread.skipped_count(r) == 2)
+            test.assert(arcread.bytes_written(r) == 4)
+            test.assert(arcread.stopped_early(r) == false)
+            test.assert(str.contains(arcread.render_report(r), "2 written, 2 skipped, 4 bytes"))
+        Err(f) => test.fail(f.message())
+    test.assert(fs.exists("${dir}/root/ok.txt"))
+    test.assert(fs.exists("${dir}/root/sub/deep.txt"))
+    test.assert(missing("${dir}/escape.txt"))
+
+@test
+fn test_a_zip_slip_archive_is_refused() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import zipfile\nz = zipfile.ZipFile('a.zip', 'w')\nfor n in ['../zipslip.txt', '..\\\\winslip.txt', '/abs.txt', 'C:/drive.txt']:\n    z.writestr(n, 'xx')\nz.close()\n")
+    match extract(dir, "a.zip", arcguard.defaults())
+        Ok(_)  => test.fail("a zip slip archive was extracted")
+        Err(f) => test.assert(arcerr.is_policy_fault(f))
+    test.assert(missing("${dir}/zipslip.txt"))
+    test.assert(missing("${dir}/winslip.txt"))
+    let lenient = arcguard.with_refuse(arcguard.defaults(), false)
+    match extract(dir, "a.zip", lenient)
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 0)
+            test.assert(arcread.skipped_count(r) == 4)
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_a_link_that_points_out_is_refused() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\ni = tarfile.TarInfo('evil'); i.type = tarfile.SYMTYPE; i.linkname = '/etc'\nt.addfile(i)\nj = tarfile.TarInfo('up'); j.type = tarfile.SYMTYPE; j.linkname = '../../..'\nt.addfile(j)\nt.close()\n")
+    let p = arcguard.with_symlinks(arcguard.defaults(), true)
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", p))))
+    test.assert(missing("${dir}/root/evil"))
+
+fn match_err(r: Result<ArcReport, ArcFault>) -> ArcFault
+    match r
+        Err(f) => f
+        Ok(_)  =>
+            test.fail("expected a refusal")
+            ArcNotAnArchive(0)
+
+@test
+fn test_a_member_under_a_link_this_extraction_made_is_refused() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nd = tarfile.TarInfo('real'); d.type = tarfile.DIRTYPE\nt.addfile(d)\ni = tarfile.TarInfo('a'); i.type = tarfile.SYMTYPE; i.linkname = 'real'\nt.addfile(i)\nf = tarfile.TarInfo('a/b'); f.size = 2\nt.addfile(f, io.BytesIO(b'xx'))\nt.close()\n")
+    let p = arcguard.with_symlinks(arcguard.defaults(), true)
+    let f = match_err(extract(dir, "a.tar", p))
+    test.assert(str.contains(f.message(), "a/b"))
+    test.assert(str.contains(f.message(), "below the link"))
+    test.assert(missing("${dir}/root/real/b"))
+
+@test
+fn test_a_link_already_on_the_disk_cannot_be_written_through() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    let outside = "${dir}/outside"
+    test.assert(fs.mkdir_all(outside))
+    test.assert(fs.symlink(outside, "${dir}/root/planted"))
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nf = tarfile.TarInfo('planted/pwned.txt'); f.size = 2\nt.addfile(f, io.BytesIO(b'xx'))\nt.close()\n")
+    let f = match_err(extract(dir, "a.tar", arcguard.defaults()))
+    test.assert(str.contains(f.message(), "link on the disk"))
+    test.assert(missing("${outside}/pwned.txt"))
+
+@test
+fn test_a_hard_link_to_a_file_outside_is_refused() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile\nt = tarfile.open('a.tar', 'w')\ni = tarfile.TarInfo('h'); i.type = tarfile.LNKTYPE; i.linkname = '../../etc/passwd'\nt.addfile(i)\nt.close()\n")
+    let p = arcguard.permissive()
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", p))))
+    test.assert(missing("${dir}/root/h"))
+
+@test
+fn test_the_default_policy_writes_no_links() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile\nt = tarfile.open('a.tar', 'w')\ni = tarfile.TarInfo('l'); i.type = tarfile.SYMTYPE; i.linkname = 'x'\nt.addfile(i)\nt.close()\n")
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", arcguard.defaults()))))
+    match extract(dir, "a.tar", arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.skipped_count(r) == 1)
+            test.assert(arcread.written_count(r) == 0)
+        Err(f) => test.fail(f.message())
+    test.assert(missing("${dir}/root/l"))
+
+@test
+fn test_the_limits_stop_a_bomb() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nfor n in range(20):\n    i = tarfile.TarInfo('f%d' % n); i.size = 100\n    t.addfile(i, io.BytesIO(b'x' * 100))\nt.close()\n")
+    let count = arcguard.with_limits(arcguard.defaults(), -1, -1, 5, -1)
+    let f = match_err(extract(dir, "a.tar", count))
+    test.assert(str.contains(f.message(), "more than 5 members"))
+    let _ = process.run("rm -rf ${dir}/root/*")
+    let total = arcguard.with_limits(arcguard.defaults(), -1, 450, -1, -1)
+    let g = match_err(extract(dir, "a.tar", total))
+    test.assert(str.contains(g.message(), "450"))
+    let _ = process.run("rm -rf ${dir}/root/*")
+    let one = arcguard.with_limits(arcguard.defaults(), 99, -1, -1, -1)
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", one))))
+
+@test
+fn test_an_existing_file_is_kept_unless_the_policy_overwrites() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\ni = tarfile.TarInfo('x.txt'); i.size = 3\nt.addfile(i, io.BytesIO(b'new'))\nt.close()\n")
+    test.assert(fs.write("${dir}/root/x.txt", "old"))
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", arcguard.defaults()))))
+    test.assert(fs.read("${dir}/root/x.txt") == Some("old"))
+    match extract(dir, "a.tar", arcguard.with_overwrite(arcguard.defaults(), true))
+        Ok(_)  => test.assert(fs.read("${dir}/root/x.txt") == Some("new"))
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_modes_and_times_are_restored_only_when_asked() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nd = tarfile.TarInfo('d'); d.type = tarfile.DIRTYPE; d.mode = 0o750; d.mtime = 1000000000\nt.addfile(d)\ni = tarfile.TarInfo('d/x.sh'); i.size = 3; i.mode = 0o755; i.mtime = 1500000000\nt.addfile(i, io.BytesIO(b'#!x'))\nt.close()\n")
+    match extract(dir, "a.tar", arcguard.defaults())
+        Ok(_)  => test.assert((fs.file_mode("${dir}/root/d/x.sh") ?? 0) != 0o755)
+        Err(f) => test.fail(f.message())
+    let again = fresh()
+    build(again,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nd = tarfile.TarInfo('d'); d.type = tarfile.DIRTYPE; d.mode = 0o750; d.mtime = 1000000000\nt.addfile(d)\ni = tarfile.TarInfo('d/x.sh'); i.size = 3; i.mode = 0o755; i.mtime = 1500000000\nt.addfile(i, io.BytesIO(b'#!x'))\nt.close()\n")
+    match extract(again, "a.tar", arcguard.permissive())
+        Ok(_)  =>
+            test.assert(fs.file_mode("${again}/root/d/x.sh") == Some(0o755))
+            test.assert(fs.file_mtime("${again}/root/d/x.sh") == Some(1500000000))
+            test.assert(fs.file_mode("${again}/root/d") == Some(0o750))
+            test.assert(fs.file_mtime("${again}/root/d") == Some(1000000000))
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_a_member_kind_that_cannot_be_written_is_named() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\ni = tarfile.TarInfo('pipe'); i.type = tarfile.FIFOTYPE\nt.addfile(i)\nf = tarfile.TarInfo('after.txt'); f.size = 2\nt.addfile(f, io.BytesIO(b'xx'))\nt.close()\n")
+    let f = match_err(extract(dir, "a.tar", arcguard.defaults()))
+    test.assert(str.contains(f.message(), "pipe"))
+    match extract(dir, "a.tar", arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.skipped_count(r) == 1)
+            test.assert(arcread.written_count(r) == 1)
+        Err(x) => test.fail(x.message())
+
+@test
+fn test_an_entry_kind_the_reader_cannot_follow_stops_a_lenient_extraction() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io\nt = tarfile.open('a.tar', 'w')\nf = tarfile.TarInfo('first.txt'); f.size = 2\nt.addfile(f, io.BytesIO(b'xx'))\ni = tarfile.TarInfo('sparse'); i.type = b'S'; i.size = 10\nt.addfile(i, io.BytesIO(b'0123456789'))\nf2 = tarfile.TarInfo('never.txt'); f2.size = 2\nt.addfile(f2, io.BytesIO(b'xx'))\nt.close()\n")
+    test.assert(arcerr.is_policy_fault(match_err(extract(dir, "a.tar", arcguard.defaults()))))
+    let _ = process.run("rm -rf ${dir}/root/*")
+    match extract(dir, "a.tar", arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.stopped_early(r))
+            test.assert(arcread.written_count(r) == 1)
+        Err(x) => test.fail(x.message())
+    test.assert(missing("${dir}/root/never.txt"))
+
+@test
+fn test_damaged_archives_are_named_for_what_is_wrong_with_them() [io, fs]
+    if not have_python()
+        return
+    let dir = fresh()
+    build(dir,
+        "import tarfile, io, gzip\nt = tarfile.open('a.tar.gz', 'w:gz')\nf = tarfile.TarInfo('big.bin'); f.size = 100000\nt.addfile(f, io.BytesIO(bytes(range(256)) * 400))\nt.close()\ndata = open('a.tar.gz', 'rb').read()\nopen('cut.tar.gz', 'wb').write(data[:len(data) // 2])\nbad = bytearray(data); bad[len(bad) // 2] ^= 255; bad[len(bad) // 2 + 1] ^= 255\nopen('bad.tar.gz', 'wb').write(bytes(bad))\nopen('text.tar', 'wb').write(b'this is just text\\n' * 100)\nopen('x.tar.br', 'wb').write(b'\\\\x0b\\\\x01\\\\x02' * 300)\nraw = gzip.decompress(data)\nopen('cut.tar', 'wb').write(raw[:700])\n")
+    let cut = match_err(extract_clean(dir, "cut.tar.gz"))
+    test.assert(arcerr.is_archive_fault(cut))
+    let bad = match_err(extract_clean(dir, "bad.tar.gz"))
+    test.assert(arcerr.is_archive_fault(bad))
+    let text = match_err(extract_clean(dir, "text.tar"))
+    test.assert(arcerr.is_archive_fault(text))
+    let br = match_err(extract_clean(dir, "x.tar.br"))
+    test.assert(str.contains(br.message(), "brotli"))
+    test.assert(str.contains(br.message(), "brotli-nv"))
+    let short = match_err(extract_clean(dir, "cut.tar"))
+    test.assert(str.contains(short.message(), "ends in the middle"))

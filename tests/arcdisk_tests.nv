@@ -1,0 +1,615 @@
+// arcdisk_tests.nv — the parts that touch a disk: the walk, the creation
+// of archives from files and into streams, and extraction from memory
+// and from streams.
+
+use std.test
+use arcerr
+use arcfmt
+use arcguard
+use arclist
+use arcmember
+use arcread
+use arcwalk
+use arcwrite
+
+fn status(cmd: Str) -> Int [io]
+    let (_, code) = process.run(cmd)
+    code
+
+fn fmt(c: ArcContainer, k: ArcCodec) -> ArcFormat
+    match arcfmt.format(c, k)
+        Ok(f)  => f
+        Err(e) =>
+            test.fail(e.message())
+            ArcFormat { container: ArcTar, codec: ArcStore }
+
+// A tree with a hidden file, an empty directory, a nested file, a link
+// and a link.
+fn tree() -> Str [io, fs]
+    let dir = fs.temp_dir()
+    let setup = "cd ${dir} && mkdir -p t/a/b t/empty t/target && printf 'one' > t/a/one.txt && printf 'two' > t/a/b/two.txt && printf 'hid' > t/.hidden && printf 'big' > t/target/skip.txt && ln -s a/one.txt t/link"
+    test.assert(status(setup) == 0)
+    "${dir}/t"
+
+fn names(ms: [ArcMember]) -> [Str]
+    var out: [Str] = []
+    for m in ms
+        list.push(out, m.name)
+    out
+
+fn is_target(name: Str) -> Bool
+    name == "target"
+
+fn walked(root: Str, o: ArcWalkOptions) -> [Str] [io, fs]
+    match arcwalk.walk(root, o)
+        Ok(ms) => names(ms)
+        Err(f) =>
+            test.fail(f.message())
+            []
+
+@test
+fn test_the_walk_lists_everything_in_byte_order() [io, fs]
+    let got = walked(tree(), arcwalk.walk_defaults())
+    test.assert_eq(got, [".hidden",
+        "a",
+        "a/b",
+        "a/b/two.txt",
+        "a/one.txt",
+        "empty",
+        "link",
+        "target",
+        "target/skip.txt"])
+
+@test
+fn test_the_walk_kinds_and_metadata() [io, fs]
+    let root = tree()
+    match arcwalk.walk(root, arcwalk.walk_defaults())
+        Ok(ms) =>
+            for m in ms
+                if m.name == "link"
+                    test.assert(m.kind == ArcSymlink)
+                    test.assert(m.link_target == "a/one.txt")
+                if m.name == "a/one.txt"
+                    test.assert(m.kind == ArcFile)
+                    test.assert(m.size == 3)
+                    test.assert(m.mode > 0)
+                    test.assert(m.mtime > 0)
+                if m.name == "empty"
+                    test.assert(m.kind == ArcDirectory)
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_the_walk_options() [io, fs]
+    let root = tree()
+    test.assert(list.contains(walked(root, arcwalk.with_hidden(arcwalk.walk_defaults(), false)), ".hidden") == false)
+    let nodirs = ArcWalkOptions { include_hidden: true, follow_symlinks: false, max_depth: 64, max_file_bytes: -1,
+                                  max_total_bytes: -1, max_entries: -1, include_directories: false }
+    test.assert_eq(walked(root, nodirs), [".hidden", "a/b/two.txt", "a/one.txt", "link", "target/skip.txt"])
+    match arcwalk.walk_excluding(root, arcwalk.walk_defaults(), is_target)
+        Ok(ms) => test.assert(list.contains(names(ms), "target/skip.txt") == false)
+        Err(f) => test.fail(f.message())
+    let follow = ArcWalkOptions { include_hidden: true, follow_symlinks: true, max_depth: 64, max_file_bytes: -1,
+                                  max_total_bytes: -1, max_entries: -1, include_directories: true }
+    match arcwalk.walk(root, follow)
+        Ok(ms) =>
+            for m in ms
+                if m.name == "link"
+                    test.assert(m.kind == ArcFile)
+        Err(f) => test.fail(f.message())
+    test.assert(arcwalk.count_entries(root, arcwalk.walk_defaults()) == 9)
+
+fn limit_of(r: Result<[ArcMember], ArcFault>) -> Str
+    match r
+        Err(ArcLimitExceeded(name, _, _)) => name
+        Err(f)                            => f.message()
+        Ok(_)                             => "walked"
+
+@test
+fn test_the_walk_limits_are_faults_and_not_silence() [io, fs]
+    let root = tree()
+    let base = arcwalk.walk_defaults()
+    test.assert(limit_of(arcwalk.walk(root, arcwalk.with_max_depth(base, 2))) == "max_depth")
+    test.assert(limit_of(arcwalk.walk(root, arcwalk.with_limits(base, 2, -1, -1))) == "max_file_bytes")
+    test.assert(limit_of(arcwalk.walk(root, arcwalk.with_limits(base, -1, 5, -1))) == "max_total_bytes")
+    test.assert(limit_of(arcwalk.walk(root, arcwalk.with_limits(base, -1, -1, 3))) == "max_entries")
+    test.assert(arcwalk.max_entries_of(arcwalk.with_limits(base, -1, -1, 3)) == 3)
+
+@test
+fn test_a_file_that_is_not_a_directory_is_not_a_root() [io, fs]
+    let root = tree()
+    match arcwalk.walk("${root}/a/one.txt", arcwalk.walk_defaults())
+        Err(ArcRootUnusable(p)) => test.assert(str.contains(p, "one.txt"))
+        _                       => test.fail("a file was walked")
+
+fn made(dest: Str, f: ArcFormat, root: Str) -> Int [io, fs]
+    match arcwrite.create_file_as(dest, f, root, arcwalk.walk_defaults(), arcwrite.options())
+        Ok(n)  => n
+        Err(g) =>
+            test.fail(g.message())
+            -1
+
+@test
+fn test_creation_and_extraction_agree_for_every_format() [io, fs]
+    let root = tree()
+    let work = fs.temp_dir()
+    for f in [fmt(ArcTar, ArcStore),
+    fmt(ArcTar, ArcGzip),
+    fmt(ArcTar, ArcZstd),
+    fmt(ArcTar, ArcLz4),
+    fmt(ArcZip, ArcStore)]
+        let dest = "${work}/out${arcfmt.extension_for(f)}"
+        let n = made(dest, f, root)
+        test.assert(n == 9)
+        match arclist.list_file(dest)
+            Ok(l)  =>
+                test.assert(arclist.count(l) == n)
+                test.assert(arclist.archive_size(l) == (fs.size(dest) ?? -1))
+            Err(g) => test.fail(g.message())
+        let out = "${work}/x${arcfmt.extension_for(f)}"
+        test.assert(fs.mkdir_all(out))
+        let policy = arcguard.with_refuse(arcguard.with_symlinks(arcguard.defaults(), true), false)
+        match arcread.extract_file_with(dest, out, policy)
+            Ok(r)  =>
+                test.assert(arcread.written_count(r) == 9)
+                test.assert(arcread.bytes_written(r) == 12)
+                test.assert(fs.read("${out}/a/b/two.txt") == Some("two"))
+                test.assert(fs.read_link("${out}/link") == Some("a/one.txt"))
+            Err(g) => test.fail("${arcfmt.format_name(f)}: ${g.message()}")
+
+@test
+fn test_the_format_comes_from_the_name_or_is_refused() [io, fs]
+    let root = tree()
+    let work = fs.temp_dir()
+    match arcwrite.create_file("${work}/x.dat", root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(ArcNoSuchFormat(d)) => test.assert(str.contains(d, "x.dat"))
+        _                       => test.fail("a name without a format was accepted")
+    match arcwrite.create_file("${work}/y.tgz", root, arcwalk.walk_defaults(), arcwrite.options())
+        Ok(n)  => test.assert(n > 0)
+        Err(g) => test.fail(g.message())
+    match arcwrite.create_file("${work}/z.tar.br", root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(ArcCodecUnavailable(_)) => test.assert(true)
+        _                           => test.fail("brotli was written")
+
+fn failing(r: Result<Int, ArcFault>) -> ArcFault
+    match r
+        Err(g) => g
+        Ok(_)  =>
+            test.fail("expected a fault")
+            ArcNotAnArchive(0)
+
+@test
+fn test_creation_faults_name_the_path_that_failed() [io, fs]
+    let root = tree()
+    let work = fs.temp_dir()
+    let tar = fmt(ArcTar, ArcStore)
+    let o = arcwrite.options()
+    let w = arcwalk.walk_defaults()
+    test.assert(arcerr.is_disk_fault(failing(arcwrite.create_file_as("/nonexistent/dir/o.tar", tar, root, w, o))))
+    match arcwalk.walk(root, w)
+        Ok(ms) =>
+            let f1 = failing(arcwrite.create_from_members("${work}/m.tar", tar, ms, [], o))
+            test.assert(str.contains(f1.message(), "sources"))
+            var missing_sources: [Str] = []
+            for m in ms
+                list.push(missing_sources, "/nonexistent/${m.name}")
+            let f2 = failing(arcwrite.create_from_members("${work}/m2.tar", tar, ms, missing_sources, o))
+            test.assert(arcerr.is_disk_fault(f2))
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_members_a_caller_assembled_are_read_from_their_sources() [io, fs]
+    let work = fs.temp_dir()
+    test.assert(fs.write("${work}/real.txt", "from disk"))
+    test.assert(fs.write("${work}/empty.txt", ""))
+    let ms = [arcmember.directory("d"), arcmember.file("d/renamed.txt", 9), arcmember.file("d/e.txt", 0),
+              arcmember.symlink("d/l", "renamed.txt")]
+    let sources = ["", "${work}/real.txt", "${work}/empty.txt", ""]
+    for f in [fmt(ArcTar, ArcGzip), fmt(ArcZip, ArcStore)]
+        let dest = "${work}/m${arcfmt.extension_for(f)}"
+        match arcwrite.create_from_members(dest, f, ms, sources, arcwrite.options())
+            Ok(n)  => test.assert(n == 4)
+            Err(g) => test.fail(g.message())
+        match arcread.read_member(dest, "d/renamed.txt")
+            Ok(found) => test.assert(found == Some(bytes.from_str("from disk")))
+            Err(g)    => test.fail(g.message())
+    match arcread.read_member("${work}/m.zip", "d/absent")
+        Ok(found) => test.assert(found == None)
+        Err(g)    => test.fail(g.message())
+    match arcread.read_member("${work}/nonexistent.zip", "x")
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a missing archive was read")
+
+fn source_of(data: Bytes) -> Buffer
+    let src = Buffer.new(bytes.len(data) + 1)
+    let _ = src.write(data)
+    let _ = src.seek(Start(0))
+    src
+
+@test
+fn test_a_tree_goes_into_a_stream_and_comes_out_of_one() [io, fs]
+    let root = tree()
+    for f in [fmt(ArcTar, ArcGzip), fmt(ArcTar, ArcStore), fmt(ArcZip, ArcStore)]
+        let sink = Buffer.new(1024)
+        match arcwrite.write_to(sink, f, root, arcwalk.walk_defaults(), arcwrite.options())
+            Ok(n)  => test.assert(n > 5)
+            Err(g) => test.fail(g.message())
+        let _ = sink.seek(Start(0))
+        let out = fs.temp_dir()
+        let policy = arcguard.with_refuse(arcguard.defaults(), false)
+        match arcread.extract_from(sink, out, policy)
+            Ok(r)  =>
+                test.assert(arcread.written_count(r) >= 6)
+                test.assert(fs.read("${out}/a/one.txt") == Some("one"))
+            Err(g) => test.fail(g.message())
+        let _ = sink.seek(Start(0))
+        match arclist.list_from(sink)
+            Ok(l)  => test.assert(arclist.count(l) >= 6)
+            Err(g) => test.fail(g.message())
+
+// A source that always fails, and a sink that always fails.
+struct Dead
+    n: Int
+
+impl Read[] for Dead
+    fn read(self, n: Int) -> Result<Bytes, IoError>
+        Err(IoNotFound)
+
+impl Write[] for Dead
+    fn write(self, data: Bytes) -> Result<Int, IoError>
+        Err(IoNotFound)
+
+@test
+fn test_a_stream_that_fails_is_a_disk_fault() [io, fs]
+    let out = fs.temp_dir()
+    match arcread.extract_from(Dead { n: 0 }, out, arcguard.defaults())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a failing stream was extracted")
+    match arclist.list_from(Dead { n: 0 })
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a failing stream was listed")
+    match arcwrite.write_to(Dead { n: 0 }, fmt(ArcTar, ArcStore), tree(), arcwalk.walk_defaults(), arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a failing sink was written")
+
+fn plain_tar() -> Bytes
+    let ms = [arcmember.directory("d"), arcmember.file("d/x.txt", 0), arcmember.file("d/y.txt", 0),
+              arcmember.symlink("d/l", "x.txt"), arcmember.hardlink("d/h", "d/x.txt"),
+              arcmember.file("d/z.txt", 0)]
+    let data = [bytes.zeros(0), bytes.from_str("xx"), bytes.from_str("yyy"), bytes.zeros(0), bytes.zeros(0),
+                bytes.from_str("z")]
+    match arcwrite.build(fmt(ArcTar, ArcStore), ms, data, arcwrite.options())
+        Ok(b)  => b
+        Err(g) =>
+            test.fail(g.message())
+            bytes.zeros(0)
+
+@test
+fn test_links_are_written_when_the_policy_says_so() [io, fs]
+    let out = fs.temp_dir()
+    match arcread.extract_bytes(plain_tar(), out, arcguard.permissive())
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 6)
+            test.assert(fs.read_link("${out}/d/l") == Some("x.txt"))
+            test.assert(fs.read("${out}/d/h") == Some("xx"))
+            test.assert(fs.is_symlink("${out}/d/h") == false)
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_a_hard_link_to_something_not_extracted_is_a_bad_member() [io, fs]
+    let ms = [arcmember.hardlink("h", "never")]
+    match arcwrite.build(fmt(ArcTar, ArcStore), ms, [bytes.zeros(0)], arcwrite.options())
+        Ok(b)  =>
+            let out = fs.temp_dir()
+            match arcread.extract_bytes(b, out, arcguard.permissive())
+                Err(g) => test.assert(arcerr.is_disk_fault(g))
+                Ok(_)  => test.fail("a dangling hard link was written")
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_the_root_must_be_a_directory_that_exists() [io, fs]
+    let work = fs.temp_dir()
+    test.assert(fs.write("${work}/file", "x"))
+    for root in ["/nonexistent/root", "${work}/file"]
+        match arcread.extract_bytes(plain_tar(), root, arcguard.defaults())
+            Err(ArcRootUnusable(p)) => test.assert(p == root)
+            _                       => test.fail("an unusable root was accepted")
+        match arcread.extract_from(source_of(plain_tar()), root, arcguard.defaults())
+            Err(ArcRootUnusable(_)) => test.assert(true)
+            _                       => test.fail("an unusable root was accepted")
+
+@test
+fn test_a_directory_in_the_way_of_a_file_is_a_bad_member() [io, fs]
+    let out = fs.temp_dir()
+    test.assert(fs.mkdir_all("${out}/d/x.txt"))
+    let p = arcguard.with_overwrite(arcguard.defaults(), true)
+    match arcread.extract_bytes(plain_tar(), out, p)
+        Err(ArcMemberRefused(m, why)) =>
+            test.assert(m == "d/x.txt")
+            test.assert(str.contains(why, "directory"))
+        _                             => test.fail("a directory was replaced by a file")
+
+@test
+fn test_an_existing_directory_is_reused() [io, fs]
+    let out = fs.temp_dir()
+    test.assert(fs.mkdir_all("${out}/d"))
+    match arcread.extract_bytes(plain_tar(), out, arcguard.permissive())
+        Ok(r)  => test.assert(arcread.written_count(r) == 6)
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_a_report_renders_one_line() [io, fs]
+    let out = fs.temp_dir()
+    match arcread.extract_bytes(plain_tar(), out, arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.render_report(r) == "4 written, 2 skipped, 6 bytes")
+            test.assert(list.len(arcread.written(r)) == 4)
+            test.assert(list.len(arcread.skipped(r)) == 2)
+            test.assert(arcfmt.format_name(r.format) == "tar")
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_something_that_is_not_a_file_cannot_be_archived() [io, fs]
+    let root = tree()
+    test.assert(status("mkfifo ${root}/pipe") == 0)
+    let work = fs.temp_dir()
+    match arcwalk.walk(root, arcwalk.walk_defaults())
+        Ok(ms) =>
+            for m in ms
+                if m.name == "pipe"
+                    test.assert(m.kind == ArcOther)
+        Err(g) => test.fail(g.message())
+    match arcwrite.create_file("${work}/p.zip", root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(ArcUnwritableKind(m, _)) => test.assert(m == "pipe")
+        _                            => test.fail("a FIFO was archived into a zip")
+
+@test
+fn test_listing_a_file_on_disk_covers_the_odd_cases() [io, fs]
+    let work = fs.temp_dir()
+    test.assert(fs.write("${work}/empty.tar", ""))
+    test.assert(arcerr.is_archive_fault(match_list_err(arclist.list_file("${work}/empty.tar"))))
+    test.assert(arcerr.is_disk_fault(match_list_err(arclist.list_file("${work}/nothing.tar"))))
+    test.assert(fs.write("${work}/locked.tar", "x"))
+    test.assert(status("chmod 000 ${work}/locked.tar") == 0)
+    if (fs.read("${work}/locked.tar") ?? "") == ""
+        test.assert(arcerr.is_disk_fault(match_list_err(arclist.list_file("${work}/locked.tar"))))
+        match arcread.read_member("${work}/locked.tar", "x")
+            Err(g) => test.assert(arcerr.is_disk_fault(g))
+            Ok(_)  => test.fail("a locked archive was read")
+        match arcread.extract_file("${work}/locked.tar", work)
+            Err(g) => test.assert(arcerr.is_disk_fault(g))
+            Ok(_)  => test.fail("a locked archive was extracted")
+    match arcread.read_member("${work}/empty.tar", "x")
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+        _      => test.fail("an empty file held a member")
+    match arcread.extract_file("${work}/empty.tar", work)
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+        _      => test.fail("an empty file was extracted")
+
+fn match_list_err(r: Result<ArcListing, ArcFault>) -> ArcFault
+    match r
+        Err(f) => f
+        Ok(_)  =>
+            test.fail("expected a fault")
+            ArcNotAnArchive(0)
+
+@test
+fn test_a_listing_is_judged_member_by_member() [io, fs]
+    let ms = [arcmember.file("ok.txt", 4), arcmember.file("../up.txt", 4), arcmember.symlink("l", "t"),
+              arcmember.file("also.txt", 4)]
+    let data = [bytes.from_str("data"), bytes.from_str("data"), bytes.zeros(0), bytes.from_str("data")]
+    match arcwrite.build(fmt(ArcTar, ArcStore), ms, data, arcwrite.options())
+        Ok(b)  =>
+            match arclist.list_bytes(b)
+                Ok(l)  =>
+                    let lenient = arcguard.with_refuse(arcguard.defaults(), false)
+                    let pairs = arclist.judged(l, "/srv/unpack", lenient)
+                    test.assert(list.len(pairs) == 4)
+                    test.assert(arcguard.verdict_name(pairs[0].1) == "write")
+                    test.assert(arcguard.verdict_name(pairs[1].1) == "skip")
+                    test.assert(arcguard.verdict_name(pairs[2].1) == "skip")
+                    test.assert(list.len(arclist.rejected(l, "/srv/unpack", lenient)) == 2)
+                    test.assert(arclist.is_acceptable(l, "/srv/unpack", lenient) == false)
+                    test.assert(arclist.is_acceptable(l, "/srv/unpack", arcguard.permissive()) == false)
+                    test.assert(arclist.member_named(l, "./also.txt") != None)
+                    test.assert(arclist.member_named(l, "absent") == None)
+                Err(g) => test.fail(g.message())
+        Err(g) => test.fail(g.message())
+    match arcwrite.build(fmt(ArcTar, ArcStore),
+        [arcmember.file("fine.txt", 1)],
+        [bytes.from_str("x")],
+        arcwrite.options())
+        Ok(b)  =>
+            match arclist.list_bytes(b)
+                Ok(l)  => test.assert(arclist.is_acceptable(l, "/srv/unpack", arcguard.defaults()))
+                Err(g) => test.fail(g.message())
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_a_size_the_archive_does_not_say_makes_the_total_unknown() [io]
+    let known = arcmember.file("a", 5)
+    let unknown = arcmember.file("b", -1)
+    let l = ArcListing { format: fmt(ArcTar, ArcStore),
+        members: [known, unknown],
+        total_size: 5,
+        archive_size: 0 }
+    test.assert(arclist.total_size(l) == -1)
+    test.assert(arclist.total_size(ArcListing { format: l.format, members: [known], total_size: 0, archive_size: 0 }) == 5)
+
+@test
+fn test_a_stream_of_garbage_stops_the_listing() [io]
+    let junk = Buffer.new(5000)
+    let _ = junk.write(bytes.from_str(str.repeat("not an archive at all\n", 200)))
+    let _ = junk.seek(Start(0))
+    match arclist.list_from(junk)
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+        Ok(_)  => test.fail("garbage was listed")
+    let again = Buffer.new(5000)
+    let _ = again.write(bytes.from_str(str.repeat("not an archive at all\n", 200)))
+    let _ = again.seek(Start(0))
+    match arcread.extract_from(again, fs.temp_dir(), arcguard.defaults())
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+        Ok(_)  => test.fail("garbage was extracted")
+
+fn read_only_root() -> Str [io, fs]
+    let out = fs.temp_dir()
+    test.assert(fs.mkdir_all("${out}/ro"))
+    test.assert(fs.write("${out}/ro/existing.txt", "old"))
+    test.assert(status("chmod 555 ${out}/ro") == 0)
+    out
+
+fn can_write_anywhere(root: Str) -> Bool [io]
+    status("test -w ${root}/ro") == 0
+
+fn tar_of(ms: [ArcMember], data: [Bytes]) -> Bytes
+    match arcwrite.build(fmt(ArcTar, ArcStore), ms, data, arcwrite.options())
+        Ok(b)  => b
+        Err(g) =>
+            test.fail(g.message())
+            bytes.zeros(0)
+
+@test
+fn test_a_directory_that_cannot_be_written_is_a_disk_fault() [io, fs]
+    let root = read_only_root()
+    if can_write_anywhere(root)
+        return
+    let p = arcguard.permissive()
+    let file = tar_of([arcmember.file("ro/new.txt", 1)], [bytes.from_str("x")])
+    match arcread.extract_bytes(file, root, p)
+        Err(ArcDiskFailed(path)) => test.assert(str.contains(path, "new.txt"))
+        _                        => test.fail("a read-only directory was written")
+    let link = tar_of([arcmember.symlink("ro/l", "x")], [bytes.zeros(0)])
+    match arcread.extract_bytes(link, root, p)
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a link was made in a read-only directory")
+    let hard = tar_of([arcmember.file("src.txt", 1), arcmember.hardlink("ro/h", "src.txt")],
+        [bytes.from_str("x"), bytes.zeros(0)])
+    match arcread.extract_bytes(hard, root, p)
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a hard link was made in a read-only directory")
+    let dir = tar_of([arcmember.directory("ro/sub")], [bytes.zeros(0)])
+    match arcread.extract_bytes(dir, root, p)
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a directory was made in a read-only directory")
+    let over = tar_of([arcmember.file("ro/existing.txt", 1)], [bytes.from_str("x")])
+    match arcread.extract_bytes(over, root, p)
+        Err(g) => test.assert(arcerr.is_policy_fault(g))
+        Ok(_)  => test.fail("a file in a read-only directory was replaced")
+    let _ = process.run("chmod 755 ${root}/ro")
+
+@test
+fn test_a_file_where_a_directory_is_needed_is_a_disk_fault() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(fs.write("${root}/a", "file"))
+    let nested = tar_of([arcmember.file("a/b/c.txt", 1)], [bytes.from_str("x")])
+    match arcread.extract_bytes(nested, root, arcguard.defaults())
+        Err(ArcDiskFailed(path)) => test.assert(str.contains(path, "a/b"))
+        _                        => test.fail("a file was used as a directory")
+    let dir = tar_of([arcmember.directory("a/b")], [bytes.zeros(0)])
+    match arcread.extract_bytes(dir, root, arcguard.defaults())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a directory was made inside a file")
+
+@test
+fn test_a_lenient_extraction_skips_what_the_disk_will_not_take() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(fs.write("${root}/keep.txt", "mine"))
+    let ms = [arcmember.file("keep.txt", 3), arcmember.file("new.txt", 3)]
+    let data = [bytes.from_str("new"), bytes.from_str("new")]
+    match arcread.extract_bytes(tar_of(ms, data), root, arcguard.with_refuse(arcguard.defaults(), false))
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 1)
+            test.assert(arcread.skipped_count(r) == 1)
+            test.assert(str.contains(arcguard.verdict_reason(arcread.skipped(r)[0]), "exists"))
+        Err(g) => test.fail(g.message())
+    test.assert(fs.read("${root}/keep.txt") == Some("mine"))
+    test.assert(fs.read("${root}/new.txt") == Some("new"))
+
+@test
+fn test_a_report_of_an_extraction_that_stopped_early_says_so() [io, fs]
+    let root = fs.temp_dir()
+    let ms = [arcmember.file("a.txt", 1)]
+    match arcread.extract_bytes(tar_of(ms, [bytes.from_str("x")]), root, arcguard.defaults())
+        Ok(r)  => test.assert(str.contains(arcread.render_report(r), "stopped early") == false)
+        Err(g) => test.fail(g.message())
+    let report = ArcReport { written: ["a"], skipped: [], bytes_written: 1,
+                             format: fmt(ArcTar, ArcStore), stopped_early: true }
+    test.assert(arcread.render_report(report) == "1 written, 0 skipped, 1 bytes, stopped early")
+
+@test
+fn test_walk_helpers_on_odd_names() [io]
+    test.assert(arcwalk.member_name("/r", "/r/./x") == "x")
+    test.assert(arcwalk.member_name("/r", "/elsewhere/x") == "/elsewhere/x")
+    let o = arcwrite.with_prefix(arcwrite.options(), "p")
+    test.assert(arcwrite.archived_name(o, "") == "p")
+    test.assert(arcwrite.archived_name(arcwrite.with_prefix(arcwrite.options(), "a\\b\\"), "c") == "a/b/c")
+
+@test
+fn test_a_walk_stops_at_its_first_limit_in_every_directory() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(status("cd ${root} && mkdir -p a b && printf 12 > a/f && printf 12 > b/f && printf 12 > b/g") == 0)
+    let o = arcwalk.with_limits(arcwalk.walk_defaults(), -1, -1, 2)
+    match arcwalk.walk(root, o)
+        Err(ArcLimitExceeded(name, limit, _)) =>
+            test.assert(name == "max_entries")
+            test.assert(limit == 2)
+        _                                     => test.fail("the entry limit was not enforced")
+
+// A sink that takes only small writes.
+struct Picky
+    limit: Int
+
+impl Write[] for Picky
+    fn write(self, data: Bytes) -> Result<Int, IoError>
+        if bytes.len(data) > self.limit
+            return Err(IoNotFound)
+        Ok(bytes.len(data))
+
+@test
+fn test_a_sink_that_fails_in_the_middle_of_a_file_is_a_disk_fault() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(fs.write("${root}/big.txt", str.repeat("x", 5000)))
+    test.assert(fs.write("${root}/empty.txt", ""))
+    match arcwrite.write_to(Picky { limit: 600 }, fmt(ArcTar, ArcStore), root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a failing sink was written")
+    let sink = Buffer.new(2048)
+    match arcwrite.write_to(sink, fmt(ArcTar, ArcStore), root, arcwalk.walk_defaults(), arcwrite.options())
+        Ok(n)  => test.assert(n == 2)
+        Err(g) => test.fail(g.message())
+
+@test
+fn test_a_source_file_that_cannot_be_read_is_a_disk_fault() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(fs.write("${root}/locked.txt", "secret"))
+    test.assert(status("chmod 000 ${root}/locked.txt") == 0)
+    if status("test -r ${root}/locked.txt") == 0
+        return
+    match arcwrite.write_to(Buffer.new(2048), fmt(ArcTar, ArcStore), root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("an unreadable file was archived")
+    let dest = fs.temp_dir() + "/o.tar"
+    match arcwrite.create_file(dest, root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("an unreadable file was archived")
+    let ms = [arcmember.file("locked.txt", 6)]
+    match arcwrite.create_from_members(dest, fmt(ArcTar, ArcStore), ms, ["${root}/locked.txt"], arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("an unreadable file was archived")
+    match arcwrite.create_from_members(dest, fmt(ArcTar, ArcStore), ms, ["${root}/gone.txt"], arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("a missing file was archived")
+    let nonempty = fs.temp_dir()
+    test.assert(fs.write("${nonempty}/a.txt", "a"))
+    test.assert(fs.write("${nonempty}/gone.txt", "g"))
+    test.assert(status("rm ${nonempty}/gone.txt") == 0)
+    match arcwrite.write_to(Buffer.new(2048), fmt(ArcTar, ArcStore), root, arcwalk.walk_defaults(), arcwrite.options())
+        Err(g) => test.assert(arcerr.is_disk_fault(g))
+        Ok(_)  => test.fail("an unreadable file was archived")
+
+@test
+fn test_the_entry_limit_stops_at_a_directory() [io, fs]
+    let root = fs.temp_dir()
+    test.assert(status("cd ${root} && mkdir d1 d2 d3 d4") == 0)
+    match arcwalk.walk(root, arcwalk.with_limits(arcwalk.walk_defaults(), -1, -1, 2))
+        Err(ArcLimitExceeded(name, _, _)) => test.assert(name == "max_entries")
+        _                                 => test.fail("the entry limit was not enforced")

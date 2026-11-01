@@ -1,0 +1,149 @@
+// oracle_tests.nv — GNU tar, gzip, zstd and Info-ZIP as the oracle.
+//
+// A tree is archived by the system tools and extracted by this package,
+// and a tree is archived by this package and checked, listed and
+// extracted by the system tools.  `diff -r` compares the trees.  A
+// machine without the tools skips the tests that need them.
+
+use std.test
+use arcfmt
+use arcguard
+use arclist
+use arcread
+use arcwalk
+use arcwrite
+
+fn sh(cmd: Str) -> Str
+    let (out, _) = process.run(cmd)
+    out
+
+fn status(cmd: Str) -> Int [io]
+    let (_, code) = process.run(cmd)
+    code
+
+fn have(tool: Str) -> Bool
+    status("command -v ${tool} > /dev/null 2>&1") == 0
+
+// A tree to archive: nested directories, an empty directory, an empty
+// file, a binary file, a text file, a hidden file and a link.
+fn make_tree(dir: Str)
+    let setup = "cd ${dir} && mkdir -p tree/src/deep tree/empty_dir && printf 'hello\\n' > tree/hello.txt && : > tree/empty_file && head -c 200000 /dev/urandom > tree/random.bin && yes 'a line that compresses' | head -n 5000 > tree/src/lines.txt && printf 'hidden' > tree/.hidden && printf 'deep' > tree/src/deep/leaf && ln -s hello.txt tree/link && chmod 755 tree/src/deep/leaf && chmod 644 tree/hello.txt && touch -d @1757376000 tree/hello.txt"
+    test.assert(status(setup) == 0)
+
+fn same_tree(a: Str, b: Str) -> Bool
+    status("diff -r --no-dereference ${a} ${b} > /dev/null 2>&1") == 0
+
+fn extract_with_all_links(archive: Str, root: Str) -> Bool [fs]
+    let p = arcguard.with_symlinks(arcguard.defaults(), true)
+    match arcread.extract_file_with(archive, root, p)
+        Ok(r)  => arcread.written_count(r) > 0
+        Err(f) =>
+            test.fail("${archive}: ${f.message()}")
+            false
+
+fn check_extracts(make: Str, archive_name: Str)
+    let dir = fs.temp_dir()
+    make_tree(dir)
+    test.assert(status("cd ${dir} && ${make}") == 0)
+    let root = "${dir}/out"
+    test.assert(fs.mkdir_all(root))
+    test.assert(extract_with_all_links("${dir}/${archive_name}", root))
+    test.assert(same_tree("${dir}/tree", "${root}/tree"))
+
+@test
+fn test_gnu_tar_archives_are_extracted_faithfully() [io, fs]
+    if not have("tar")
+        return
+    check_extracts("tar -cf t.tar tree", "t.tar")
+    check_extracts("tar --format=ustar -cf t.tar tree", "t.tar")
+    check_extracts("tar --format=gnu -cf t.tar tree", "t.tar")
+    check_extracts("tar --format=pax -cf t.tar tree", "t.tar")
+
+@test
+fn test_compressed_tars_are_extracted_faithfully() [io, fs]
+    if not have("tar") or not have("gzip")
+        return
+    check_extracts("tar -czf t.tar.gz tree", "t.tar.gz")
+    check_extracts("tar -czf t.tgz tree", "t.tgz")
+    if have("zstd")
+        check_extracts("tar -cf - tree | zstd -q -3 -o t.tar.zst", "t.tar.zst")
+        check_extracts("tar -cf - tree | zstd -q -19 -o t.tar.zst", "t.tar.zst")
+
+@test
+fn test_info_zip_archives_are_extracted_faithfully() [io, fs]
+    if not have("zip")
+        return
+    check_extracts("zip -q -r --symlinks t.zip tree", "t.zip")
+    check_extracts("zip -q -r -0 --symlinks t.zip tree", "t.zip")
+    check_extracts("zip -q -r -9 -X --symlinks t.zip tree", "t.zip")
+
+fn as_policy_names(l: ArcListing) -> [Str]
+    var out: [Str] = []
+    for m in arclist.members(l)
+        list.push(out, m.name)
+    out
+
+@test
+fn test_listing_agrees_with_the_system_tool() [io, fs]
+    if not have("tar")
+        return
+    let dir = fs.temp_dir()
+    make_tree(dir)
+    test.assert(status("cd ${dir} && tar -czf t.tar.gz tree") == 0)
+    match arclist.list_file("${dir}/t.tar.gz")
+        Ok(l)  =>
+            let theirs = str.to_int(str.trim(sh("cd ${dir} && tar -tzf t.tar.gz | wc -l"))) ?? -1
+            let names = as_policy_names(l)
+            test.assert(arclist.count(l) == theirs)
+            test.assert(list.contains(names, "tree/src/deep/leaf"))
+            test.assert(arcfmt.format_name(arclist.format_of(l)) == "tar.gz")
+        Err(f) => test.fail(f.message())
+
+@test
+fn test_gnu_tar_reads_what_this_package_writes() [io, fs]
+    if not have("tar")
+        return
+    let dir = fs.temp_dir()
+    make_tree(dir)
+    for name in ["o.tar", "o.tar.gz", "o.tar.zst"]
+        if name == "o.tar.zst" and not have("zstd")
+            continue
+        match arcwrite.create_file("${dir}/${name}", "${dir}/tree", arcwalk.walk_defaults(), arcwrite.options())
+            Ok(n)  => test.assert(n > 0)
+            Err(f) => test.fail("${name}: ${f.message()}")
+        test.assert(status("cd ${dir} && tar -tf ${name} > /dev/null") == 0)
+        let out = "${dir}/x_${name}"
+        test.assert(fs.mkdir_all(out))
+        test.assert(status("cd ${out} && tar -xf ../${name}") == 0)
+        test.assert(same_tree("${dir}/tree", out))
+
+@test
+fn test_info_zip_reads_what_this_package_writes() [io, fs]
+    if not have("unzip")
+        return
+    let dir = fs.temp_dir()
+    make_tree(dir)
+    match arcwrite.create_file("${dir}/o.zip", "${dir}/tree", arcwalk.walk_defaults(), arcwrite.options())
+        Ok(n)  => test.assert(n > 0)
+        Err(f) => test.fail(f.message())
+    test.assert(status("cd ${dir} && unzip -tq o.zip > /dev/null") == 0)
+    let out = "${dir}/x_zip"
+    test.assert(fs.mkdir_all(out))
+    test.assert(status("cd ${out} && unzip -q ../o.zip") == 0)
+    test.assert(same_tree("${dir}/tree", out))
+
+@test
+fn test_the_archive_made_twice_is_the_same_bytes() [io, fs]
+    let dir = fs.temp_dir()
+    make_tree(dir)
+    for name in ["a.tar", "a.tar.gz", "a.zip"]
+        let first = "${dir}/1_${name}"
+        let second = "${dir}/2_${name}"
+        match arcwrite.create_file(first, "${dir}/tree", arcwalk.walk_defaults(), arcwrite.options())
+            Ok(_)  => test.assert(true)
+            Err(f) => test.fail(f.message())
+        let _ = process.run("touch -d @1900000000 ${dir}/tree/hello.txt")
+        match arcwrite.create_file(second, "${dir}/tree", arcwalk.walk_defaults(), arcwrite.options())
+            Ok(_)  => test.assert(true)
+            Err(f) => test.fail(f.message())
+        test.assert(fs.read_bytes(first) == fs.read_bytes(second))
