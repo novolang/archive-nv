@@ -1,0 +1,495 @@
+// arcpump.nv — an archive as a stream of members and their bytes, with
+// nothing performed.
+//
+// The reading half of the package is two layers.  This one is a state
+// machine that takes the archive in chunks, works out what it is, undoes
+// the outer codec of a tar, runs tar-nv's reader, and answers events.
+// `arcread` writes the events to a disk, `arclist` collects them, and
+// `arcread.read_member_bytes` stops at the one it wants.  Nothing here
+// touches a disk, so every case it handles is a test over bytes.
+//
+// A tar is handled as it arrives: each chunk goes through the decoder of
+// its codec and then through the tar reader, and what comes out is
+// handed on before the next chunk is read.  A zip is kept until the end,
+// because its directory is at the end and says where every entry is.
+
+use arcerr
+use arcfmt
+use arcguard
+use arcmember
+use flateerror
+use inflate
+use lz4error
+use lz4read
+use tarerror
+use tarread
+use zipentry
+use ziperror
+use zipread
+use zstddec
+use zstderror
+
+// Something the archive held.
+//
+// A member starts, its bytes arrive in as many pieces as the container
+// and the chunking make of them, and it ends.  A directory, a link and
+// a member of an unwritable kind start and end with no bytes between.
+// For a zip symbolic link the bytes are the link's target, as the format
+// stores it.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     match ArcMemberEnd
+//         ArcMemberEnd => println("one member finished")
+//         _            => println("something else")
+// ```
+pub enum ArcEvent
+    // A member begins.
+    ArcMemberStart(member: ArcMember)
+    // Some of the current member's bytes.
+    ArcMemberData(chunk: Bytes)
+    // The current member is complete.
+    ArcMemberEnd
+
+// An archive being read.
+//
+// Opaque in practice: the fields are here so that the state can be
+// reviewed.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.is_done(arcpump.pump(None))}")      // false
+// ```
+pub struct ArcPump
+    // 0 while the format is still being decided, 1 for a tar, 2 for a zip
+    // being collected, 3 once the archive is complete or has failed.
+    stage: Int
+    // The first bytes, kept while the format is decided.
+    head: Bytes
+    // The format a file name suggested, used when the bytes name none.
+    hint: ?ArcFormat
+    // The format found, once decided.
+    format: ?ArcFormat
+    // The outer gzip decoder of a tar.gz.
+    gz: ?Inflater
+    // The outer Zstandard decoder of a tar.zst.
+    zst: ?ZstDecoder
+    // The outer LZ4 reader of a tar.lz4.
+    lz4: ?Lz4Reader
+    // The tar reader, once the outer layer has been undone.
+    tar: TarReader
+    // The chunks of a zip, kept until its directory can be read.
+    zip: [Bytes]
+    // How many bytes have been pushed.
+    consumed: Int
+    // The name of the member last started, for the faults that name one.
+    current: Str
+    // The failure, once there is one.
+    failure: ?ArcFault
+
+// A pump at the start of an archive.
+//
+// `hint` is the format the file's name suggests, or `None` for a stream
+// that has no name.  The bytes decide when they can; the hint only
+// answers for what has no magic number, which is brotli.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.consumed(arcpump.pump(None))}")     // 0
+// ```
+pub fn pump(hint: ?ArcFormat) -> ArcPump
+    ArcPump { stage: 0, head: bytes.zeros(0), hint: hint, format: None, gz: None, zst: None,
+              lz4: None, tar: tarread.reader(), zip: [], consumed: 0, current: "", failure: None }
+
+// Give the pump the next chunk, and take what it revealed.
+//
+// The events produced before a failure are returned with it.  An empty
+// chunk reveals nothing.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     let (p, evs) = arcpump.push(arcpump.pump(None), bytes.from_str(""))
+//     println("${list.len(evs)}")                           // 0
+// ```
+pub fn push(p: ArcPump, chunk: Bytes) -> (ArcPump, [ArcEvent])
+    if p.failure != None or p.stage == STAGE_DONE
+        return (p, [])
+    var w = open_work(p)
+    w.consumed = w.consumed + bytes.len(chunk)
+    if w.stage == STAGE_SNIFF
+        w.head = bytes.concat([w.head, chunk])
+        if bytes.len(w.head) >= arcfmt.magic_length()
+            decide(var w)
+            if w.stage == STAGE_TAR
+                let held = w.head
+                w.head = bytes.zeros(0)
+                feed_tar(var w, held)
+            else if w.stage == STAGE_ZIP
+                list.push(w.zip, w.head)
+                w.head = bytes.zeros(0)
+    else if w.stage == STAGE_TAR
+        feed_tar(var w, chunk)
+    else
+        list.push(w.zip, bytes.clone(chunk))
+    (close_work(w), w.events)
+
+// The archive is over: what the last bytes completed, and the verdict.
+//
+// A tar that stops before its two zero blocks is `ArcTruncated`, and so
+// is a codec stream that stops inside a block.  A zip is read now.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     let (p, _) = arcpump.end(arcpump.pump(None))
+//     match arcpump.failure(p)
+//         Some(f) => println(f.message())
+//         None    => println("complete")
+// ```
+pub fn end(p: ArcPump) -> (ArcPump, [ArcEvent])
+    if p.failure != None or p.stage == STAGE_DONE
+        return (p, [])
+    var w = open_work(p)
+    if w.stage == STAGE_SNIFF
+        decide(var w)
+        if w.stage == STAGE_TAR
+            let held = w.head
+            w.head = bytes.zeros(0)
+            feed_tar(var w, held)
+        else if w.stage == STAGE_ZIP
+            list.push(w.zip, w.head)
+            w.head = bytes.zeros(0)
+    if w.failure == None and w.stage == STAGE_TAR
+        end_tar(var w)
+    else if w.failure == None and w.stage == STAGE_ZIP
+        read_zip(var w)
+    if w.failure == None
+        w.stage = STAGE_DONE
+    (close_work(w), w.events)
+
+// The failure the pump stopped on, or `None`.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.failure(arcpump.pump(None)) == None}")   // true
+// ```
+pub fn failure(p: ArcPump) -> ?ArcFault
+    p.failure
+
+// The format the pump decided on, or `None` while it has not.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.format_of(arcpump.pump(None)) == None}")   // true
+// ```
+pub fn format_of(p: ArcPump) -> ?ArcFormat
+    p.format
+
+// Whether the archive has been read to its end without a failure.
+//
+// A tar is complete at its two zero blocks, and the pump goes on reading
+// what follows through the codec so that the codec's own check is made.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.is_done(arcpump.pump(None))}")      // false
+// ```
+pub fn is_done(p: ArcPump) -> Bool
+    if p.failure != None
+        return false
+    p.stage == STAGE_DONE or p.stage == STAGE_TAR and tarread.is_done(p.tar)
+
+// How many bytes of the archive have been pushed.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.consumed(arcpump.pump(None))}")     // 0
+// ```
+pub fn consumed(p: ArcPump) -> Int
+    p.consumed
+
+const STAGE_SNIFF = 0
+const STAGE_TAR = 1
+const STAGE_ZIP = 2
+const STAGE_DONE = 3
+
+// The work of one call: the pump's registers, writable, and the events
+// being made.
+struct Work
+    var stage: Int
+    var head: Bytes
+    hint: ?ArcFormat
+    var format: ?ArcFormat
+    var gz: ?Inflater
+    var zst: ?ZstDecoder
+    var lz4: ?Lz4Reader
+    var tar: TarReader
+    var zip: [Bytes]
+    var consumed: Int
+    var current: Str
+    var failure: ?ArcFault
+    var events: [ArcEvent]
+
+fn open_work(p: ArcPump) -> Work
+    Work { stage: p.stage, head: bytes.clone(p.head), hint: p.hint, format: p.format, gz: p.gz,
+           zst: p.zst, lz4: p.lz4, tar: p.tar, zip: p.zip[:], consumed: p.consumed,
+           current: p.current, failure: None, events: [] }
+
+fn close_work(w: Work) -> ArcPump
+    ArcPump { stage: w.stage, head: w.head, hint: w.hint, format: w.format, gz: w.gz, zst: w.zst,
+              lz4: w.lz4, tar: w.tar, zip: w.zip, consumed: w.consumed, current: w.current,
+              failure: w.failure }
+
+fn fail(var w: Work, f: ArcFault)
+    if w.failure == None
+        w.failure = Some(f)
+    w.stage = STAGE_DONE
+
+// Decide the format from the bytes held, or from the hint, and set up the
+// stage and the decoder.
+fn decide(var w: Work)
+    var found = arcfmt.sniff(w.head)
+    if found == None
+        found = w.hint
+    match found
+        None    => fail(var w, ArcNotAnArchive(0))
+        Some(f) =>
+            w.format = Some(f)
+            if not arcfmt.codec_is_available(f.codec)
+                fail(var w, ArcCodecUnavailable(f.codec))
+                return
+            match f.container
+                ArcZip =>
+                    w.stage = STAGE_ZIP
+                ArcTar =>
+                    w.stage = STAGE_TAR
+                    match f.codec
+                        ArcGzip =>
+                            w.gz = Some(inflate.inflater(GzipWrapped))
+                        ArcZstd =>
+                            w.zst = Some(zstddec.decoder())
+                        ArcLz4  =>
+                            w.lz4 = Some(lz4read.reader())
+                        _       => 0
+
+// Undo the outer codec on a chunk and hand the result to the tar reader.
+fn feed_tar(var w: Work, chunk: Bytes)
+    let plain = decode_outer(var w, chunk)
+    feed_plain(var w, plain)
+
+// The bytes a chunk becomes once the outer codec has been undone.
+fn decode_outer(var w: Work, chunk: Bytes) -> Bytes
+    match w.gz
+        Some(d) =>
+            let (next, out) = inflate.feed(d, chunk)
+            w.gz = Some(next)
+            match inflate.error(next)
+                Some(cause) => fail(var w, flate_fault(w.current, cause))
+                None        => 0
+            return out
+        None    => 0
+    match w.zst
+        Some(d) =>
+            let (next, out) = zstddec.feed(d, chunk)
+            w.zst = Some(next)
+            match zstddec.error(next)
+                Some(cause) => fail(var w, zst_fault(w.current, cause))
+                None        => 0
+            return out
+        None    => 0
+    match w.lz4
+        Some(r) =>
+            let (next, out) = lz4read.feed(r, chunk)
+            w.lz4 = Some(next)
+            match lz4read.error(next)
+                Some(cause) => fail(var w, lz4_fault(w.current, cause))
+                None        => 0
+            return out
+        None    => 0
+    bytes.clone(chunk)
+
+// Hand undecoded tar bytes to the reader and turn its events into ours.
+fn feed_plain(var w: Work, plain: Bytes)
+    if bytes.len(plain) == 0
+        return
+    let (next, events) = tarread.feed(w.tar, plain)
+    w.tar = next
+    take_tar_events(var w, events)
+    if w.failure == None
+        match tarread.error(next)
+            Some(e) => fail(var w, tar_fault(w.current, e))
+            None    => 0
+
+fn take_tar_events(var w: Work, events: [TarEvent])
+    for ev in events
+        match ev
+            TarHeaderSeen(entry) =>
+                let member = arcmember.of_tar_entry(entry)
+                w.current = arcmember.name_of(member)
+                list.push(w.events, ArcMemberStart(member))
+            TarDataSeen(c)       => list.push(w.events, ArcMemberData(bytes.clone(c)))
+            TarEntryDone         => list.push(w.events, ArcMemberEnd)
+            TarArchiveDone       => 0
+
+// The end of a tar: close the codec, hand on its last bytes, and ask the
+// reader whether the archive was whole.
+fn end_tar(var w: Work)
+    match w.gz
+        Some(d) =>
+            match inflate.finish(d)
+                Ok(tail)   => feed_plain(var w, tail)
+                Err(cause) => fail(var w, flate_fault(w.current, cause))
+        None    => 0
+    match w.zst
+        Some(d) =>
+            match zstddec.finish(d)
+                Ok(tail)   => feed_plain(var w, tail)
+                Err(cause) => fail(var w, zst_fault(w.current, cause))
+        None    => 0
+    match w.lz4
+        Some(r) =>
+            match lz4read.finish(r)
+                Ok(tail)   => feed_plain(var w, tail)
+                Err(cause) => fail(var w, lz4_fault(w.current, cause))
+        None    => 0
+    if w.failure != None
+        return
+    match tarread.finish(w.tar)
+        Ok(tail) => take_tar_events(var w, tail)
+        Err(e)   => fail(var w, tar_fault(w.current, e))
+
+// The zip is whole: read its directory and answer every entry in the
+// order the directory lists them.
+fn read_zip(var w: Work)
+    let archive = bytes.concat(w.zip)
+    w.zip = []
+    match zipread.open(archive)
+        Err(e) => fail(var w, zip_fault("", e))
+        Ok(a)  =>
+            for e in a.entries
+                if w.failure != None
+                    return
+                zip_member(var w, e, archive)
+
+fn zip_member(var w: Work, e: ZipEntry, archive: Bytes)
+    var member = arcmember.of_zip_entry(e)
+    w.current = e.name
+    var body = bytes.zeros(0)
+    if arcmember.has_data(member) or arcmember.kind_of(member) == ArcSymlink
+        match zip_data(e, archive)
+            Ok(data) =>
+                body = bytes.clone(data)
+            Err(f)   =>
+                fail(var w, f)
+                return
+    if arcmember.kind_of(member) == ArcSymlink
+        member = ArcMember { name: member.name, kind: ArcSymlink, size: 0, packed_size: member.packed_size,
+                             mode: member.mode, mtime: member.mtime, link_target: bytes.to_str(body),
+                             raw_kind: member.raw_kind }
+        list.push(w.events, ArcMemberStart(member))
+        list.push(w.events, ArcMemberEnd)
+        return
+    list.push(w.events, ArcMemberStart(member))
+    if bytes.len(body) > 0
+        list.push(w.events, ArcMemberData(body))
+    list.push(w.events, ArcMemberEnd)
+
+// The decoded bytes of one entry of an archive held whole.
+fn zip_data(e: ZipEntry, archive: Bytes) -> Result<Bytes, ArcFault>
+    let n = bytes.len(archive)
+    if e.local_offset + 30 > n
+        return Err(ArcCorrupt(e.name, e.local_offset))
+    match zipread.parse_local(bytes.slice(archive, e.local_offset, e.local_offset + 30), e.local_offset)
+        Err(x)    => Err(zip_fault(e.name, x))
+        Ok(local) =>
+            let r = zipread.data_range(e, local)
+            if r.start + r.length > n
+                return Err(ArcTruncated(e.name))
+            match zipread.decode_entry(e, bytes.slice(archive, r.start, r.start + r.length))
+                Ok(data) => Ok(data)
+                Err(x)   => Err(zip_fault(e.name, x))
+
+// The bytes of one named member of a zip held whole, or `None` when it has
+// none by that name.
+//
+// The name is compared after separators and `.` segments are normalised,
+// and the last entry with the name wins, as an extractor's would.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     match arcpump.zip_member_bytes(bytes.from_str(""), "a.txt")
+//         Ok(_)  => println("found or not")
+//         Err(f) => println(f.message())                    // not an archive
+// ```
+pub fn zip_member_bytes(archive: Bytes, name: Str) -> Result<?Bytes, ArcFault>
+    match zipread.open(archive)
+        Err(e) => Err(zip_fault("", e))
+        Ok(a)  =>
+            let want = arcguard.normalise(name)
+            for e in list.rev(a.entries)
+                if arcguard.normalise(e.name) == want and not zipentry.is_directory(e)
+                    return Ok(Some(zip_data(e, archive)!))
+            Ok(None)
+
+// A tar-nv failure as the archive's fault.  A first block that is not a
+// header means the bytes were never a tar.
+fn tar_fault(member: Str, e: TarError) -> ArcFault
+    match e
+        BadUstarMagic(0)              => ArcNotAnArchive(0)
+        BadHeaderChecksum(0, _, _)    => ArcNotAnArchive(0)
+        ShortBlock(0, _)              => ArcNotAnArchive(0)
+        ShortBlock(_, _)              => ArcTruncated(member)
+        UnexpectedEnd(_)              => ArcTruncated(member)
+        UnsupportedEntryKind(_, kind) => ArcUnwritableKind(member, "tar entry of type byte ${kind}")
+        _                             => ArcCorrupt(member, tarerror.byte_of(e))
+
+// A zip-nv failure as the archive's fault.
+fn zip_fault(member: Str, e: ZipError) -> ArcFault
+    match e
+        NoEndOfDirectory            => ArcNotAnArchive(0)
+        UnsupportedMethod(n, _)     => ArcUnwritableKind(n, "zip entry stored with a method this build cannot decode")
+        EncryptedEntry(n)           => ArcUnwritableKind(n, "encrypted zip entry")
+        DirectoryOutOfRange(off, _) => ArcTruncated(member)
+        _                           => ArcCorrupt(member, max_int(ziperror.offset_of(e), 0))
+
+// A flate-nv failure as the archive's fault.
+fn flate_fault(member: Str, cause: FlateError) -> ArcFault
+    if flateerror.is_corrupt(cause)
+        return ArcCorrupt(member, max_int(flateerror.offset_of(cause), 0))
+    ArcTruncated(member)
+
+// A zstd-nv failure as the archive's fault.
+fn zst_fault(member: Str, cause: ZstFault) -> ArcFault
+    if zstderror.is_incomplete(cause.kind)
+        return ArcTruncated(member)
+    ArcCorrupt(member, max_int(cause.at.offset, 0))
+
+// An lz4-nv failure as the archive's fault.
+fn lz4_fault(member: Str, cause: Lz4Fault) -> ArcFault
+    if lz4error.is_incomplete(cause)
+        return ArcTruncated(member)
+    ArcCorrupt(member, max_int(lz4error.offset_of(cause), 0))
+
+fn max_int(a: Int, b: Int) -> Int
+    if a > b
+        return a
+    b

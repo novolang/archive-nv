@@ -1,0 +1,415 @@
+// arcpack.nv — an archive being made, with nothing performed.
+//
+// The writing half of the package is two layers, as the reading half is.
+// This one takes members and their bytes, one member at a time, and
+// answers the bytes of the archive as they become known.  `arcwrite`
+// reads files and writes the answer to a disk or to a caller's stream;
+// `arcwrite.build` feeds it from memory.  Nothing here touches a disk,
+// so what an archive contains is a test over bytes.
+//
+// A tar is made as it goes: each member's header, its bytes and its
+// padding come out before the next member is read, and the codec of a
+// compressed tar takes them chunk by chunk.  A zip comes out as it goes
+// too, one entry at a time, because the entry is the unit it compresses;
+// the directory is written at the end.
+
+use arcerr
+use arcfmt
+use arcmember
+use arcwrite
+use deflate
+use flate
+use flatecheck
+use lz4frame
+use lz4write
+use tarwrite
+use zipentry
+use zipwrite
+use zstdenc
+
+// An archive being made.
+//
+// Opaque in practice: the fields are here so that the state can be
+// reviewed.
+//
+// ```novo
+// use arcpack
+// use arcfmt
+// use arcwrite
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcStore)
+//         Ok(f) =>
+//             match arcpack.packer(f, arcwrite.options())
+//                 Ok(p)  => println("${arcpack.members_of(p)}")       // 0
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub struct ArcPacker
+    // What is being made.
+    format: ArcFormat
+    // How.
+    options: ArcOptions
+    // The tar writer, for a tar.
+    tar: TarWriter
+    // The zip writer, for a zip.
+    zip: ZipWriter
+    // The gzip encoder of a tar.gz.
+    gz: ?Deflater
+    // The Zstandard encoder of a tar.zst.
+    zst: ?ZstEncoder
+    // The LZ4 writer of a tar.lz4.
+    lz4: ?Lz4Writer
+    // The member whose bytes are arriving, as it will be archived.
+    current: ?ArcMember
+    // The bytes of the current member, kept for a zip.
+    held: [Bytes]
+    // The deflate level of a zip's entries, checked when the packer was made.
+    level: FlateLevel
+    // How many members have been finished.
+    members: Int
+
+// A packer for a format.
+//
+// `ArcCodecUnavailable` for a codec this build cannot provide, and
+// `ArcNoSuchFormat` for a level outside the codec's range or a zip entry
+// codec other than stored and deflated.
+//
+// ```novo
+// use arcpack
+// use arcfmt
+// use arcwrite
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcBrotli)
+//         Ok(f) =>
+//             match arcpack.packer(f, arcwrite.options())
+//                 Ok(_)  => println("ready")
+//                 Err(e) => println(e.message())          // the brotli codec is not available
+//         Err(e) => println(e.message())
+// ```
+pub fn packer(f: ArcFormat, o: ArcOptions) -> Result<ArcPacker, ArcFault>
+    if not arcfmt.codec_is_available(f.codec)
+        return Err(ArcCodecUnavailable(f.codec))
+    var gz: ?Deflater = None
+    var zst: ?ZstEncoder = None
+    var lz4: ?Lz4Writer = None
+    var level = flate.balanced()
+    match f.container
+        ArcZip =>
+            match o.entry_codec
+                ArcStore => 0
+                ArcGzip  =>
+                    level = flate_level(o.level)!
+                other    =>
+                    return Err(ArcNoSuchFormat("a zip entry is stored or deflated, not ${arcfmt.codec_name(other)}"))
+        ArcTar =>
+            match f.codec
+                ArcGzip =>
+                    level = flate_level(o.level)!
+                    gz = Some(deflate.deflater(GzipWrapped, level))
+                ArcZstd =>
+                    zst = Some(zstdenc.encoder(zstd_level(o.level)!))
+                ArcLz4  =>
+                    match lz4write.writer(lz4frame.default_header(), 16)
+                        Ok(w)  =>
+                            lz4 = Some(w)
+                        // cov: skip — the default header and table log are ones the writer accepts
+                        Err(_) =>
+                            return Err(ArcNoSuchFormat("the lz4 writer could not be set up"))
+                _       => 0
+    Ok(ArcPacker { format: f, options: o, tar: tarwrite.writer(PaxFormat), zip: zipwrite.writer(),
+                   gz: gz, zst: zst, lz4: lz4, current: None, held: [], level: level, members: 0 })
+
+// How many members have been finished.
+//
+// ```novo
+// use arcpack
+// use arcfmt
+// use arcwrite
+//
+// fn main() [io]
+//     match arcfmt.format(ArcZip, ArcStore)
+//         Ok(f) =>
+//             match arcpack.packer(f, arcwrite.options())
+//                 Ok(p)  => println("${arcpack.members_of(p)}")       // 0
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn members_of(p: ArcPacker) -> Int
+    p.members
+
+// Begin a member, and take the bytes that can already be written.
+//
+// The member is archived under the name, mode and time the options
+// decide.  A file's size must be known; a zip entry also needs the
+// whole member, so its bytes come out when it ends.  A device node or a
+// FIFO is refused by name, and so is a hard link in a zip, which has no
+// such thing.
+//
+// ```novo
+// use arcpack
+// use arcfmt
+// use arcmember
+// use arcwrite
+//
+// fn main() [io]
+//     match arcfmt.format(ArcTar, ArcStore)
+//         Ok(f) =>
+//             match arcpack.packer(f, arcwrite.options())
+//                 Ok(p) =>
+//                     match arcpack.begin(p, arcmember.file("a.txt", 3))
+//                         Ok((_, out)) => println("${bytes.len(out)}")      // 512
+//                         Err(e)       => println(e.message())
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn begin(p: ArcPacker, member: ArcMember) -> Result<(ArcPacker, Bytes), ArcFault>
+    let archived = archived_member(p.options, member)
+    match p.format.container
+        ArcZip =>
+            match archived.kind
+                ArcOther    =>
+                    return Err(ArcUnwritableKind(member.name, "device, FIFO or socket"))
+                ArcHardlink =>
+                    return Err(ArcUnwritableKind(member.name, "hard link in a zip"))
+                _           => 0
+            Ok((with_current(p, archived, []), bytes.zeros(0)))
+        ArcTar =>
+            let header = arcmember.to_tar_header(archived)
+            match tarwrite.write_header(p.tar, header)
+                Err(e)             => Err(ArcCorrupt(member.name, 0))
+                Ok((writer, head)) =>
+                    let (next, out) = encode(with_tar(p, writer, archived), head)
+                    Ok((next, out))
+
+// Give the packer more of the current member's bytes, and take what can
+// be written.
+//
+// ```novo
+// use arcpack
+//
+// fn main() [io]
+//     println("a packer takes a member's bytes in as many pieces as it likes")
+// ```
+pub fn data(p: ArcPacker, chunk: Bytes) -> (ArcPacker, Bytes)
+    match p.format.container
+        ArcZip =>
+            var held = p.held[:]
+            list.push(held, bytes.clone(chunk))
+            (with_held(p, held), bytes.zeros(0))
+        ArcTar =>
+            let (writer, out) = tarwrite.write_data(p.tar, chunk)
+            encode(with_tar_only(p, writer), out)
+
+// End the current member, and take the rest of its bytes.
+//
+// For a tar this is the padding, and an error when fewer bytes arrived
+// than the header promised.  For a zip it is the whole entry.
+//
+// ```novo
+// use arcpack
+//
+// fn main() [io]
+//     println("a member ends when its bytes have all been given")
+// ```
+pub fn end_member(p: ArcPacker) -> Result<(ArcPacker, Bytes), ArcFault>
+    let name = current_name(p)
+    match p.format.container
+        ArcTar =>
+            match tarwrite.end_entry(p.tar)
+                Err(_)            => Err(ArcCorrupt(name, 0))
+                Ok((writer, pad)) =>
+                    let (next, out) = encode(with_tar_only(p, writer), pad)
+                    Ok((counted(next), out))
+        ArcZip => end_zip_member(p)
+
+// End the archive, and take the last of its bytes.
+//
+// For a tar the two zero blocks and whatever the codec still holds, for
+// a zip the central directory.
+//
+// ```novo
+// use arcpack
+// use arcfmt
+// use arcwrite
+//
+// fn main() [io]
+//     match arcfmt.format(ArcZip, ArcStore)
+//         Ok(f) =>
+//             match arcpack.packer(f, arcwrite.options())
+//                 Ok(p) =>
+//                     match arcpack.finish(p)
+//                         Ok(out) => println("${bytes.len(out)}")      // 22
+//                         Err(e)  => println(e.message())
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn finish(p: ArcPacker) -> Result<Bytes, ArcFault>
+    match p.format.container
+        ArcZip =>
+            match zipwrite.finish(p.zip)
+                Ok(tail) => Ok(tail)
+                // cov: skip — only an archive comment over 65535 bytes is refused, and none is ever set
+                Err(_)   => Err(ArcCorrupt("", 0))
+        ArcTar =>
+            match tarwrite.finish(p.tar)
+                Err(_)            => Err(ArcCorrupt(current_name(p), 0))
+                Ok((writer, end)) =>
+                    let (next, out) = encode(with_tar_only(p, writer), end)
+                    let tail = close_codec(next)!
+                    Ok(bytes.concat([out, tail]))
+
+// The member as it is archived under the options: its name with the
+// prefix, its mode and time as the options decide.
+fn archived_member(o: ArcOptions, m: ArcMember) -> ArcMember
+    ArcMember { name: arcwrite.archived_name(o, m.name), kind: m.kind, size: m.size,
+                packed_size: m.packed_size, mode: arcwrite.archived_mode(o, m),
+                mtime: arcwrite.archived_mtime(o, m), link_target: m.link_target,
+                raw_kind: m.raw_kind }
+
+fn current_name(p: ArcPacker) -> Str
+    match p.current
+        Some(m) => m.name
+        None    => ""
+
+fn counted(p: ArcPacker) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: p.tar, zip: p.zip, gz: p.gz, zst: p.zst,
+                lz4: p.lz4, current: None, held: [], level: p.level, members: p.members + 1 }
+
+fn with_current(p: ArcPacker, m: ArcMember, held: [Bytes]) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: p.tar, zip: p.zip, gz: p.gz, zst: p.zst,
+                lz4: p.lz4, current: Some(m), held: held[:], level: p.level, members: p.members }
+
+fn with_held(p: ArcPacker, held: [Bytes]) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: p.tar, zip: p.zip, gz: p.gz, zst: p.zst,
+                lz4: p.lz4, current: p.current, held: held[:], level: p.level, members: p.members }
+
+fn with_tar(p: ArcPacker, writer: TarWriter, m: ArcMember) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: writer, zip: p.zip, gz: p.gz, zst: p.zst,
+                lz4: p.lz4, current: Some(m), held: [], level: p.level, members: p.members }
+
+fn with_tar_only(p: ArcPacker, writer: TarWriter) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: writer, zip: p.zip, gz: p.gz, zst: p.zst,
+                lz4: p.lz4, current: p.current, held: [], level: p.level, members: p.members }
+
+fn with_codecs(p: ArcPacker, gz: ?Deflater, zst: ?ZstEncoder, lz4: ?Lz4Writer) -> ArcPacker
+    ArcPacker { format: p.format, options: p.options, tar: p.tar, zip: p.zip, gz: gz, zst: zst,
+                lz4: lz4, current: p.current, held: p.held[:], level: p.level, members: p.members }
+
+// Run bytes of the tar through the outer codec.
+fn encode(p: ArcPacker, plain: Bytes) -> (ArcPacker, Bytes)
+    if bytes.len(plain) == 0
+        return (p, bytes.zeros(0))
+    match p.gz
+        Some(d) =>
+            let (next, out) = deflate.push(d, plain)
+            return (with_codecs(p, Some(next), None, None), out)
+        None    => 0
+    match p.zst
+        Some(e) =>
+            let (next, out) = zstdenc.push(e, plain)
+            return (with_codecs(p, None, Some(next), None), out)
+        None    => 0
+    match p.lz4
+        Some(w) =>
+            let (next, out) = lz4write.push(w, plain)
+            return (with_codecs(p, None, None, Some(next)), out)
+        None    => 0
+    (p, bytes.clone(plain))
+
+// Close the outer codec and answer what it still held.
+fn close_codec(p: ArcPacker) -> Result<Bytes, ArcFault>
+    match p.gz
+        Some(d) =>
+            let (_, tail) = deflate.finish(d)
+            return Ok(tail)
+        None    => 0
+    match p.zst
+        Some(e) =>
+            match zstdenc.close(e)
+                Ok(tail) =>
+                    return Ok(tail)
+                // cov: skip — close fails only for a parameter the encoder was not built with
+                Err(_)   =>
+                    return Err(ArcCorrupt("", 0))
+        None    => 0
+    match p.lz4
+        Some(w) =>
+            match lz4write.close(w)
+                Ok(tail) =>
+                    return Ok(tail)
+                // cov: skip — close fails only for a parameter the writer was not built with
+                Err(_)   =>
+                    return Err(ArcCorrupt("", 0))
+        None    => 0
+    Ok(bytes.zeros(0))
+
+// The deflate level the options ask for.
+fn flate_level(n: Int) -> Result<FlateLevel, ArcFault>
+    if n < 0
+        return Ok(flate.balanced())
+    match flate.level(n)
+        Ok(l)  => Ok(l)
+        Err(_) => Err(ArcNoSuchFormat("compression level ${n} is outside 0 to 9"))
+
+// The Zstandard level the options ask for: the scale of 0 to 9 starts at
+// the fastest level there is.
+fn zstd_level(n: Int) -> Result<ZstLevel, ArcFault>
+    if n < 0
+        return Ok(zstdenc.balanced())
+    var lv = n
+    if lv < 1
+        lv = 1
+    match zstdenc.level(lv)
+        Ok(l)  => Ok(l)
+        Err(_) => Err(ArcNoSuchFormat("compression level ${n} is outside 0 to 9"))
+
+// Finish a zip entry: pick stored or deflated, build the entry with its
+// attributes, and take its bytes.
+fn end_zip_member(p: ArcPacker) -> Result<(ArcPacker, Bytes), ArcFault>
+    match p.current
+        None    => Ok((p, bytes.zeros(0)))
+        Some(m) =>
+            let data = bytes.concat(p.held)
+            var body = bytes.clone(data)
+            match m.kind
+                ArcSymlink =>
+                    body = bytes.from_str(m.link_target)
+                ArcFile    => 0
+                _          =>
+                    body = bytes.zeros(0)
+            let crc = flatecheck.crc32_of(body)
+            let base = arcmember.to_zip_entry(ArcMember { name: m.name, kind: m.kind, size: bytes.len(body),
+                                                          packed_size: -1, mode: m.mode, mtime: m.mtime,
+                                                          link_target: m.link_target, raw_kind: -1 },
+                                                          crc)
+            var entry = base
+            var stored = body
+            if wants_deflate(p, m, body)
+                let packed = deflate.compress(body, RawDeflate, p.level)
+                if not arcwrite.would_store(p.options, m, bytes.len(packed))
+                    entry = deflated_of(base, bytes.len(packed))
+                    stored = bytes.clone(packed)
+            match zipwrite.add_raw(p.zip, entry, stored)
+                Err(_)        => Err(ArcCorrupt(m.name, 0))
+                Ok((zw, out)) =>
+                    let next = ArcPacker { format: p.format, options: p.options, tar: p.tar, zip: zw,
+                                           gz: None, zst: None, lz4: None, current: None, held: [],
+                                           level: p.level, members: p.members + 1 }
+                    Ok((next, out))
+
+fn wants_deflate(p: ArcPacker, m: ArcMember, body: Bytes) -> Bool
+    match p.options.entry_codec
+        ArcGzip =>
+            match m.kind
+                ArcFile => bytes.len(body) > 0
+                _       => false
+        _       => false
+
+// The entry with its method changed to deflated and its packed size.
+fn deflated_of(e: ZipEntry, packed: Int) -> ZipEntry
+    ZipEntry { name: e.name, method: ZipDeflated, crc32: e.crc32, compressed_size: packed,
+               uncompressed_size: e.uncompressed_size, local_offset: e.local_offset,
+               dos_time: e.dos_time, extra: e.extra, comment: e.comment,
+               external_attrs: e.external_attrs, flags: e.flags }
