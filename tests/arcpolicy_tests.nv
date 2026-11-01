@@ -1,0 +1,207 @@
+// arcpolicy_tests.nv — the guard's rules one by one, the faults and the
+// format table, over names and numbers with no disk.
+
+use std.test
+use arcerr
+use arcfmt
+use arcguard
+use arcmember
+
+fn verdict(p: ArcPolicy, m: ArcMember) -> Str
+    let (_, v) = arcguard.judge(arcguard.guard("/srv/unpack", p), m)
+    arcguard.verdict_name(v)
+
+fn reason(p: ArcPolicy, m: ArcMember) -> Str
+    let (_, v) = arcguard.judge(arcguard.guard("/srv/unpack", p), m)
+    arcguard.verdict_reason(v)
+
+@test
+fn test_a_nul_and_a_drive_letter_are_named() [io]
+    let p = arcguard.defaults()
+    test.assert(str.contains(reason(p, arcmember.file("a\0b", 1)), "NUL"))
+    test.assert(str.contains(reason(p, arcmember.file("C:\\x", 1)), "drive letter"))
+    test.assert(str.contains(reason(p, arcmember.file("/etc", 1)), "absolute"))
+    test.assert(str.contains(reason(p, arcmember.file("a/../b", 1)), ".."))
+    test.assert(str.contains(reason(p, arcmember.file("./", 1)), "empty"))
+    test.assert(arcguard.name_is_safe("1:x"))
+
+@test
+fn test_the_component_and_depth_limits() [io]
+    let p = arcguard.defaults()
+    test.assert(verdict(p, arcmember.file(str.repeat("n", 255), 1)) == "write")
+    test.assert(str.contains(reason(p, arcmember.file(str.repeat("n", 256), 1)), "component"))
+    let deep = str.repeat("d/", 64) + "d"
+    test.assert(str.contains(reason(p, arcmember.file(deep, 1)), "nests 65 deep"))
+    test.assert(arcguard.depth_of("") == 0)
+    test.assert(arcguard.depth_of("./") == 0)
+    test.assert(arcguard.depth_of("a//b/./c/") == 3)
+
+@test
+fn test_the_size_and_member_limits() [io]
+    let p = arcguard.with_limits(arcguard.defaults(), 10, 25, 2, -1)
+    test.assert(verdict(p, arcmember.file("a", 10)) == "write")
+    test.assert(str.contains(reason(p, arcmember.file("a", 11)), "11 bytes"))
+    var g = arcguard.guard("/r", p)
+    let (g1, v1) = arcguard.judge(g, arcmember.file("a", 10))
+    let (g2, v2) = arcguard.judge(g1, arcmember.file("b", 10))
+    let (g3, v3) = arcguard.judge(g2, arcmember.file("c", 1))
+    test.assert(arcguard.verdict_name(v1) == "write")
+    test.assert(arcguard.verdict_name(v2) == "write")
+    test.assert(str.contains(arcguard.verdict_reason(v3), "more than 2 members"))
+    test.assert(arcguard.seen(g3) == 3)
+    test.assert(arcguard.accepted_bytes(g3) == 20)
+    test.case("an unknown size is not counted against a limit")
+    test.assert(verdict(p, arcmember.file("u", -1)) == "write")
+    test.case("a directory's size does not count toward the total")
+    let (d1, _) = arcguard.judge(arcguard.guard("/r", p), arcmember.directory("d"))
+    test.assert(arcguard.accepted_bytes(d1) == 0)
+
+@test
+fn test_links_follow_their_own_policy_switches() [io]
+    let sym = arcguard.with_symlinks(arcguard.defaults(), true)
+    test.assert(verdict(sym, arcmember.symlink("l", "t")) == "write")
+    test.assert(str.contains(reason(arcguard.defaults(), arcmember.symlink("l", "t")), "symbolic"))
+    test.assert(verdict(sym, arcmember.hardlink("h", "t")) == "refuse")
+    test.assert(str.contains(reason(arcguard.defaults(), arcmember.hardlink("h", "t")), "hard"))
+    let hard = arcguard.with_hardlinks(arcguard.defaults(), true)
+    test.assert(verdict(hard, arcmember.hardlink("h", "t")) == "write")
+    test.assert(str.contains(reason(hard, arcmember.hardlink("h", "../t")), "link target"))
+    test.assert(arcguard.allows_hardlinks(hard))
+    test.assert(arcguard.allows_hardlinks(arcguard.defaults()) == false)
+    let times = arcguard.with_times(arcguard.defaults(), true)
+    test.assert(arcguard.restores_times(times))
+    test.assert(arcguard.restores_times(arcguard.defaults()) == false)
+
+@test
+fn test_a_symlink_target_is_read_from_the_links_own_directory() [io]
+    let p = arcguard.with_symlinks(arcguard.defaults(), true)
+    test.assert(verdict(p, arcmember.symlink("a/b/l", "../c")) == "write")
+    test.assert(verdict(p, arcmember.symlink("a/b/l", "../../c")) == "write")
+    test.assert(verdict(p, arcmember.symlink("a/b/l", "../../../c")) == "refuse")
+    test.assert(verdict(p, arcmember.symlink("l", "./x/../y")) == "write")
+    test.assert(verdict(p, arcmember.symlink("l", "x//y")) == "write")
+    test.assert(str.contains(reason(p, arcmember.symlink("l", "")), "no target"))
+    test.assert(str.contains(reason(p, arcmember.symlink("l", "C:/x")), "absolute"))
+    test.assert(str.contains(reason(p, arcmember.symlink("l", "a\0b")), "NUL"))
+    test.assert(str.contains(reason(p, arcmember.symlink("l", "\\\\share")), "absolute"))
+
+@test
+fn test_a_member_under_any_link_is_refused_and_a_sibling_is_not() [io]
+    let p = arcguard.with_hardlinks(arcguard.with_symlinks(arcguard.defaults(), true), true)
+    let (g1, _) = arcguard.judge(arcguard.guard("/r", p), arcmember.symlink("a", "b"))
+    let (g2, _) = arcguard.judge(g1, arcmember.hardlink("c", "d"))
+    let (_, under_a) = arcguard.judge(g2, arcmember.file("a/x/y", 1))
+    let (_, under_c) = arcguard.judge(g2, arcmember.directory("c/sub"))
+    let (_, same) = arcguard.judge(g2, arcmember.file("a", 1))
+    let (_, sibling) = arcguard.judge(g2, arcmember.file("ab/x", 1))
+    test.assert(arcguard.verdict_name(under_a) == "refuse")
+    test.assert(arcguard.verdict_name(under_c) == "refuse")
+    test.assert(arcguard.verdict_name(same) == "refuse")
+    test.assert(arcguard.verdict_name(sibling) == "write")
+
+@test
+fn test_an_unwritable_kind_is_stopped_by_the_policy() [io]
+    let dev = ArcMember { name: "dev/x", kind: ArcOther, size: 0, packed_size: -1, mode: -1, mtime: -1,
+                          link_target: "", raw_kind: 51 }
+    test.assert(verdict(arcguard.permissive(), dev) == "refuse")
+    test.assert(verdict(arcguard.with_refuse(arcguard.permissive(), false), dev) == "skip")
+
+@test
+fn test_the_verdict_accessors() [io]
+    let g = arcguard.guard("/r", arcguard.defaults())
+    let (_, w) = arcguard.judge(g, arcmember.file("a", 1))
+    let (_, s) = arcguard.judge(arcguard.guard("/r", arcguard.with_refuse(arcguard.defaults(), false)),
+        arcmember.file("../a", 1))
+    let (_, r) = arcguard.judge(g, arcmember.file("../a", 1))
+    test.assert(arcguard.verdict_path(w) == "/r/a")
+    test.assert(arcguard.verdict_path(s) == "")
+    test.assert(arcguard.verdict_reason(w) == "")
+    test.assert(arcguard.verdict_name(s) == "skip")
+    test.assert(arcguard.fault_of(s) == None)
+    test.assert(arcguard.fault_of(r) != None)
+    test.assert(arcguard.verdict_path(r) == "")
+
+@test
+fn test_the_root_is_normalised() [io]
+    test.assert(arcguard.root_of(arcguard.guard("/srv/unpack///", arcguard.defaults())) == "/srv/unpack")
+    test.assert(arcguard.root_of(arcguard.guard("C:\\unpack\\", arcguard.defaults())) == "C:/unpack")
+    test.assert(arcguard.destination("/", "x/y") == "/x/y")
+    test.assert(arcguard.destination("/r", "a\\b") == "/r/a/b")
+    test.assert(arcguard.destination("/r", "") == "")
+    test.assert(arcguard.max_members_of(arcguard.defaults()) == 100000)
+    test.assert(arcguard.allows_symlinks(arcguard.permissive()))
+
+@test
+fn test_every_fault_says_something_and_is_sorted() [io]
+    let all = [ArcNotAnArchive(7), ArcCorrupt("m", 9), ArcCorrupt("", 9), ArcTruncated("m"),
+               ArcCodecUnavailable(ArcBrotli), ArcCodecUnavailable(ArcStore), ArcMemberRefused("m", "why"),
+               ArcLimitExceeded("max_members", 1, 2), ArcDiskFailed("/p"), ArcRootUnusable("/r"),
+               ArcUnwritableKind("m", "pipe"), ArcNoSuchFormat("zip.gz")]
+    for f in all
+        test.assert(str.len(f.message()) > 8)
+        test.assert(arcerr.fault_message(f) == f.message())
+    test.assert(arcerr.member_of(ArcCorrupt("m", 9)) == "m")
+    test.assert(arcerr.member_of(ArcMemberRefused("r", "w")) == "r")
+    test.assert(arcerr.member_of(ArcUnwritableKind("u", "k")) == "u")
+    test.assert(arcerr.member_of(ArcDiskFailed("/p")) == "")
+    test.assert(str.starts_with(ArcCorrupt("m", 9).message(), "m: "))
+    test.assert(str.starts_with(ArcCorrupt("", 9).message(), "the archive"))
+    test.assert(str.contains(ArcCodecUnavailable(ArcStore).message(), "provide") == false)
+    test.assert(arcerr.is_archive_fault(ArcNotAnArchive(0)))
+    test.assert(arcerr.is_archive_fault(ArcCorrupt("", 0)))
+    test.assert(arcerr.is_archive_fault(ArcTruncated("")))
+    test.assert(arcerr.is_disk_fault(ArcDiskFailed("")))
+    test.assert(arcerr.is_disk_fault(ArcRootUnusable("")))
+    test.assert(arcerr.is_policy_fault(ArcMemberRefused("", "")))
+    test.assert(arcerr.is_policy_fault(ArcUnwritableKind("", "")))
+    test.assert(arcerr.is_archive_fault(ArcNoSuchFormat("")) == false)
+    test.assert(arcerr.is_policy_fault(ArcNoSuchFormat("")) == false)
+    test.assert(arcerr.is_disk_fault(ArcNoSuchFormat("")) == false)
+
+fn named(f: Result<ArcFormat, ArcFault>) -> Str
+    match f
+        Ok(x)  => arcfmt.format_name(x)
+        Err(e) => e.message()
+
+@test
+fn test_every_format_and_extension() [io]
+    test.assert(named(arcfmt.format(ArcTar, ArcStore)) == "tar")
+    test.assert(named(arcfmt.format(ArcTar, ArcGzip)) == "tar.gz")
+    test.assert(named(arcfmt.format(ArcTar, ArcZstd)) == "tar.zst")
+    test.assert(named(arcfmt.format(ArcTar, ArcLz4)) == "tar.lz4")
+    test.assert(named(arcfmt.format(ArcTar, ArcBrotli)) == "tar.br")
+    test.assert(str.contains(named(arcfmt.format(ArcZip, ArcZstd)), "no outer zstd layer"))
+    for pair in [("a.TAR", "tar"), ("a.Tar.Gz", "tar.gz"), ("a.tzst", "tar.zst"), ("a.tar.lz4", "tar.lz4"),
+                 ("a.tar.br", "tar.br"), ("A.ZIP", "zip")]
+        match arcfmt.of_extension(pair.0)
+            Some(f) => test.assert(arcfmt.format_name(f) == pair.1)
+            None    => test.fail(pair.0)
+    for f in [ArcFormat { container: ArcTar, codec: ArcStore }, ArcFormat { container: ArcTar, codec: ArcGzip },
+              ArcFormat { container: ArcTar, codec: ArcZstd }, ArcFormat { container: ArcTar, codec: ArcLz4 },
+              ArcFormat { container: ArcTar, codec: ArcBrotli }, ArcFormat { container: ArcZip, codec: ArcStore }]
+        test.assert(arcfmt.extension_for(f) == "." + arcfmt.format_name(f))
+        test.assert(arcfmt.codec_name(arcfmt.codec_of(f)) != "")
+        test.assert(arcfmt.container_name(arcfmt.container_of(f)) != "")
+
+@test
+fn test_sniffing_every_magic() [io]
+    for pair in [([0x1f, 0x8b, 8, 0], "tar.gz"), ([0x28, 0xb5, 0x2f, 0xfd], "tar.zst"),
+                 ([0x04, 0x22, 0x4d, 0x18], "tar.lz4"), ([80, 75, 3, 4], "zip"), ([80, 75, 5, 6], "zip"),
+                 ([80, 75, 7, 8], "zip")]
+        match arcfmt.sniff(bytes.from_byte_list(pair.0))
+            Some(f) => test.assert(arcfmt.format_name(f) == pair.1)
+            None    => test.fail(pair.1)
+    test.assert(arcfmt.sniff(bytes.from_byte_list([1, 2, 3, 4])) == None)
+    test.assert(arcfmt.sniff(bytes.from_byte_list([1, 2])) == None)
+    test.assert(arcfmt.extension_disagrees("a.txt", bytes.from_byte_list([80, 75, 3, 4])) == false)
+    test.assert(arcfmt.extension_disagrees("a.tar", bytes.from_byte_list([1, 2, 3, 4])) == false)
+    test.assert(arcfmt.detect("a.tar.zst", bytes.from_byte_list([1, 2, 3, 4])) != None)
+    test.assert(arcfmt.detect("a.txt", bytes.from_byte_list([1, 2, 3, 4])) == None)
+
+@test
+fn test_each_codec_names_its_package() [io]
+    test.assert(arcfmt.codec_package(ArcGzip) == "flate-nv")
+    test.assert(arcfmt.codec_package(ArcZstd) == "zstd-nv")
+    test.assert(arcfmt.codec_package(ArcLz4) == "lz4-nv")
+    test.assert(arcfmt.codec_package(ArcBrotli) == "brotli-nv")
+    test.assert(arcfmt.codec_package(ArcStore) == "")

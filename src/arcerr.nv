@@ -85,9 +85,9 @@ pub enum ArcFault
 //     println(arcerr.fault_message(ArcTruncated("src/main.nv")))
 // ```
 impl Error for ArcFault
-    // Panics with `not implemented` until the bodies land.
+    // The same sentence as `fault_message`.
     fn message(self) -> Str
-        todo("archive-nv.arcerr.ArcFault.message")
+        fault_message(self)
 
 // The same sentence as a free function, for a caller holding a fault
 // it is not returning.
@@ -99,7 +99,17 @@ impl Error for ArcFault
 //     println(arcerr.fault_message(ArcRootUnusable("/nonexistent")))
 // ```
 pub fn fault_message(f: ArcFault) -> Str []
-    todo("archive-nv.arcerr.fault_message")
+    match f
+        ArcNotAnArchive(off)             => "not an archive: no known container or codec at byte ${off}"
+        ArcCorrupt(m, off)               => named(m, "the archive is damaged at byte ${off}")
+        ArcTruncated(m)                  => named(m, "the archive ends in the middle of this member")
+        ArcCodecUnavailable(c)           => "the ${arcfmt.codec_name(c)} codec is not available in this build" + provider(c)
+        ArcMemberRefused(m, why)         => named(m, "refused: ${why}")
+        ArcLimitExceeded(name, lim, got) => "the limit ${name} is ${lim} and the archive reaches ${got}"
+        ArcDiskFailed(path)              => "the disk refused an operation on ${path}"
+        ArcRootUnusable(path)            => "the extraction root ${path} does not exist, is not a directory or cannot be entered"
+        ArcUnwritableKind(m, kind)       => named(m, "a ${kind} cannot be written to a disk")
+        ArcNoSuchFormat(d)               => "no such format: ${d}"
 
 // The member a fault is about, or `""` when it is about the archive as
 // a whole.
@@ -111,7 +121,12 @@ pub fn fault_message(f: ArcFault) -> Str []
 //     println(arcerr.member_of(ArcTruncated("src/main.nv")))
 // ```
 pub fn member_of(f: ArcFault) -> Str []
-    todo("archive-nv.arcerr.member_of")
+    match f
+        ArcCorrupt(m, _)        => m
+        ArcTruncated(m)         => m
+        ArcMemberRefused(m, _)  => m
+        ArcUnwritableKind(m, _) => m
+        _                       => ""
 
 // True when the ARCHIVE is at fault: corrupt, truncated, not an
 // archive, or using a codec this build has not got.
@@ -127,7 +142,12 @@ pub fn member_of(f: ArcFault) -> Str []
 //     println("${theirs}")
 // ```
 pub fn is_archive_fault(f: ArcFault) -> Bool []
-    todo("archive-nv.arcerr.is_archive_fault")
+    match f
+        ArcNotAnArchive(_)     => true
+        ArcCorrupt(_, _)       => true
+        ArcTruncated(_)        => true
+        ArcCodecUnavailable(_) => true
+        _                      => false
 
 // True when the MACHINE is at fault: a disk that would not take the
 // write, a root that cannot be entered.
@@ -140,7 +160,10 @@ pub fn is_archive_fault(f: ArcFault) -> Bool []
 //     println("${ours}")
 // ```
 pub fn is_disk_fault(f: ArcFault) -> Bool []
-    todo("archive-nv.arcerr.is_disk_fault")
+    match f
+        ArcDiskFailed(_)   => true
+        ArcRootUnusable(_) => true
+        _                  => false
 
 // True when the caller's POLICY refused: an escape, a limit, a kind
 // this package will not write.
@@ -156,4 +179,22 @@ pub fn is_disk_fault(f: ArcFault) -> Bool []
 //     println("${policy}")
 // ```
 pub fn is_policy_fault(f: ArcFault) -> Bool []
-    todo("archive-nv.arcerr.is_policy_fault")
+    match f
+        ArcMemberRefused(_, _)    => true
+        ArcLimitExceeded(_, _, _) => true
+        ArcUnwritableKind(_, _)   => true
+        _                         => false
+
+// A sentence about a member, led by the member's name; with no member it
+// is the sentence alone.
+fn named(member: Str, sentence: Str) -> Str
+    if str.len(member) == 0
+        return sentence
+    "${member}: ${sentence}"
+
+// The package that would provide a codec, as a clause for a message.
+fn provider(c: arcfmt.ArcCodec) -> Str
+    let pkg = arcfmt.codec_package(c)
+    if str.len(pkg) == 0
+        return ""
+    ", and ${pkg} would provide it"

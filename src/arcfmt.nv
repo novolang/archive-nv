@@ -29,6 +29,9 @@
 // it is a function rather than a constant so the answer changes with the
 // build rather than with a comment.
 
+use arcerr
+use tarheader
+
 // How members are laid out.
 //
 // ```novo
@@ -87,7 +90,9 @@ pub struct ArcFormat
 //     println(arcfmt.container_name(ArcZip))
 // ```
 pub fn container_name(c: ArcContainer) -> Str []
-    todo("archive-nv.arcfmt.container_name")
+    match c
+        ArcTar => "tar"
+        ArcZip => "zip"
 
 // The lower-case name of a codec: `store`, `gzip`, `zstd`, `lz4`,
 // `brotli`.
@@ -99,7 +104,12 @@ pub fn container_name(c: ArcContainer) -> Str []
 //     println(arcfmt.codec_name(ArcGzip))
 // ```
 pub fn codec_name(c: ArcCodec) -> Str []
-    todo("archive-nv.arcfmt.codec_name")
+    match c
+        ArcStore  => "store"
+        ArcGzip   => "gzip"
+        ArcZstd   => "zstd"
+        ArcLz4    => "lz4"
+        ArcBrotli => "brotli"
 
 // A format from its two halves, refusing a combination that has no
 // meaning.
@@ -118,7 +128,12 @@ pub fn codec_name(c: ArcCodec) -> Str []
 //         Err(e) => println(e.message())
 // ```
 pub fn format(c: ArcContainer, codec: ArcCodec) -> Result<ArcFormat, ArcFault> []
-    todo("archive-nv.arcfmt.format")
+    match c
+        ArcZip =>
+            match codec
+                ArcStore => Ok(ArcFormat { container: ArcZip, codec: ArcStore })
+                _        => Err(ArcNoSuchFormat("a zip compresses each entry itself and has no outer ${codec_name(codec)} layer"))
+        ArcTar => Ok(ArcFormat { container: ArcTar, codec: codec })
 
 // The conventional name of a format: `tar`, `tar.gz`, `tar.zst`,
 // `tar.lz4`, `tar.br`, `zip`.
@@ -132,7 +147,15 @@ pub fn format(c: ArcContainer, codec: ArcCodec) -> Result<ArcFormat, ArcFault> [
 //         Err(_) => println("no such format")
 // ```
 pub fn format_name(f: ArcFormat) -> Str []
-    todo("archive-nv.arcfmt.format_name")
+    match f.container
+        ArcZip => "zip"
+        ArcTar =>
+            match f.codec
+                ArcStore  => "tar"
+                ArcGzip   => "tar.gz"
+                ArcZstd   => "tar.zst"
+                ArcLz4    => "tar.lz4"
+                ArcBrotli => "tar.br"
 
 // Which container a format uses.
 //
@@ -145,7 +168,7 @@ pub fn format_name(f: ArcFormat) -> Str []
 //         Err(_) => println("no such format")
 // ```
 pub fn container_of(f: ArcFormat) -> ArcContainer []
-    todo("archive-nv.arcfmt.container_of")
+    f.container
 
 // Which codec a format uses.
 //
@@ -158,7 +181,7 @@ pub fn container_of(f: ArcFormat) -> ArcContainer []
 //         Err(_) => println("no such format")
 // ```
 pub fn codec_of(f: ArcFormat) -> ArcCodec []
-    todo("archive-nv.arcfmt.codec_of")
+    f.codec
 
 // True when this build can compress and decompress with this codec.
 //
@@ -175,7 +198,9 @@ pub fn codec_of(f: ArcFormat) -> ArcCodec []
 //     println("${have}")
 // ```
 pub fn codec_is_available(c: ArcCodec) -> Bool []
-    todo("archive-nv.arcfmt.codec_is_available")
+    match c
+        ArcBrotli => false
+        _         => true
 
 // Every codec this build can actually use.
 //
@@ -190,7 +215,7 @@ pub fn codec_is_available(c: ArcCodec) -> Bool []
 //         println(arcfmt.codec_name(c))
 // ```
 pub fn available_codecs() -> [ArcCodec] []
-    todo("archive-nv.arcfmt.available_codecs")
+    [ArcStore, ArcGzip, ArcZstd, ArcLz4]
 
 // The package that provides a codec, for a message: `flate-nv`,
 // `zstd-nv`, `lz4-nv`, `brotli-nv`, or `""` for `ArcStore`.
@@ -205,7 +230,12 @@ pub fn available_codecs() -> [ArcCodec] []
 //     println(arcfmt.codec_package(ArcBrotli))
 // ```
 pub fn codec_package(c: ArcCodec) -> Str []
-    todo("archive-nv.arcfmt.codec_package")
+    match c
+        ArcStore  => ""
+        ArcGzip   => "flate-nv"
+        ArcZstd   => "zstd-nv"
+        ArcLz4    => "lz4-nv"
+        ArcBrotli => "brotli-nv"
 
 // How many bytes `sniff` needs to decide.
 //
@@ -220,7 +250,7 @@ pub fn codec_package(c: ArcCodec) -> Str []
 //     println("${arcfmt.magic_length()}")
 // ```
 pub fn magic_length() -> Int []
-    todo("archive-nv.arcfmt.magic_length")
+    512
 
 // The format the first bytes of a file identify, or `None`.
 //
@@ -247,7 +277,24 @@ pub fn magic_length() -> Int []
 //                 None    => println("not an archive")
 // ```
 pub fn sniff(head: Bytes) -> ?ArcFormat []
-    todo("archive-nv.arcfmt.sniff")
+    let n = bytes.len(head)
+    if n >= 4
+        let word = bytes.u32_be_at(head, 0) ?? 0
+        if (word >> 16) == 0x1f8b
+            return Some(ArcFormat { container: ArcTar, codec: ArcGzip })
+        if word == 0x28b52ffd
+            return Some(ArcFormat { container: ArcTar, codec: ArcZstd })
+        if word == 0x04224d18
+            return Some(ArcFormat { container: ArcTar, codec: ArcLz4 })
+        if word == 0x504b0304 or word == 0x504b0506 or word == 0x504b0708
+            return Some(ArcFormat { container: ArcZip, codec: ArcStore })
+    if n >= 512
+        match tarheader.parse(bytes.slice(head, 0, 512), 0)
+            Ok(_)  =>
+                return Some(ArcFormat { container: ArcTar, codec: ArcStore })
+            Err(_) =>
+                return None
+    None
 
 // The format a file NAME suggests, or `None`.
 //
@@ -264,7 +311,20 @@ pub fn sniff(head: Bytes) -> ?ArcFormat []
 //         None    => println("no format in that name")
 // ```
 pub fn of_extension(file_name: Str) -> ?ArcFormat []
-    todo("archive-nv.arcfmt.of_extension")
+    let n = str.lower(file_name)
+    if str.ends_with(n, ".tar")
+        return Some(ArcFormat { container: ArcTar, codec: ArcStore })
+    if str.ends_with(n, ".tar.gz") or str.ends_with(n, ".tgz")
+        return Some(ArcFormat { container: ArcTar, codec: ArcGzip })
+    if str.ends_with(n, ".tar.zst") or str.ends_with(n, ".tzst")
+        return Some(ArcFormat { container: ArcTar, codec: ArcZstd })
+    if str.ends_with(n, ".tar.lz4")
+        return Some(ArcFormat { container: ArcTar, codec: ArcLz4 })
+    if str.ends_with(n, ".tar.br")
+        return Some(ArcFormat { container: ArcTar, codec: ArcBrotli })
+    if str.ends_with(n, ".zip")
+        return Some(ArcFormat { container: ArcZip, codec: ArcStore })
+    None
 
 // The format of a named file whose first bytes are in hand, preferring
 // the BYTES.
@@ -286,7 +346,9 @@ pub fn of_extension(file_name: Str) -> ?ArcFormat []
 //                 None    => println("not an archive")
 // ```
 pub fn detect(file_name: Str, head: Bytes) -> ?ArcFormat []
-    todo("archive-nv.arcfmt.detect")
+    match sniff(head)
+        Some(f) => Some(f)
+        None    => of_extension(file_name)
 
 // True when the name says one format and the bytes say another.
 //
@@ -305,7 +367,12 @@ pub fn detect(file_name: Str, head: Bytes) -> ?ArcFormat []
 //     println("${wrong}")
 // ```
 pub fn extension_disagrees(file_name: Str, head: Bytes) -> Bool []
-    todo("archive-nv.arcfmt.extension_disagrees")
+    match of_extension(file_name)
+        None        => false
+        Some(named) =>
+            match sniff(head)
+                None       => false
+                Some(seen) => seen != named
 
 // The extension a format is conventionally written with, with the
 // leading dot: `.tar.gz`, `.zip`.
@@ -322,7 +389,15 @@ pub fn extension_disagrees(file_name: Str, head: Bytes) -> Bool []
 //         Err(_) => println("no such format")
 // ```
 pub fn extension_for(f: ArcFormat) -> Str []
-    todo("archive-nv.arcfmt.extension_for")
+    match f.container
+        ArcZip => ".zip"
+        ArcTar =>
+            match f.codec
+                ArcStore  => ".tar"
+                ArcGzip   => ".tar.gz"
+                ArcZstd   => ".tar.zst"
+                ArcLz4    => ".tar.lz4"
+                ArcBrotli => ".tar.br"
 
 // True when the container can be read from the front without seeking.
 //
@@ -339,4 +414,6 @@ pub fn extension_for(f: ArcFormat) -> Str []
 //     println("${streamable}")
 // ```
 pub fn is_streamable(c: ArcContainer) -> Bool []
-    todo("archive-nv.arcfmt.is_streamable")
+    match c
+        ArcTar => true
+        ArcZip => false
