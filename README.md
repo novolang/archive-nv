@@ -9,11 +9,6 @@ novo-lang. The formats themselves belong to
 [lz4-nv](https://novo-lang.org/packages/lz4-nv). What this package adds is the
 disk, and the disk is where the dangerous part is.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
-
 ## What extraction has to get right
 
 An archive contains a list of member names, and those names come from whoever
@@ -70,9 +65,6 @@ novo pkg build
 novo test
 ```
 
-Today `novo test` fails on purpose: every assertion reaches
-`not implemented: archive-nv.<module>.<fn>`.
-
 ## What the package contains
 
 | Module | Contents | Effects |
@@ -85,10 +77,13 @@ Today `novo test` fails on purpose: every assertion reaches
 | `arcread` | Extraction, and the report it produces. | none, `[fs]`, or the caller's stream plus `[fs]` |
 | `arcwalk` | What goes into an archive, and in what order. | none or `[fs]` |
 | `arcwrite` | Creation. | none, `[fs]`, or the caller's stream plus `[fs]` |
+| `arcpump` | An archive as a stream of members and their bytes: format detection, the outer codec, tar-nv's reader, and a zip kept until its directory can be read. `arclist` and `arcread` are written on it. | none |
+| `arcpack` | The same in the other direction: members and their bytes in, archive bytes out, one member at a time. `arcwrite` is written on it. | none |
 
-138 public items: 8 structs, 5 enums, 125 functions, and one `Error`
-implementation. Of the 125 functions, 21 touch the disk, three take a caller's
-stream, and the other 101 perform nothing.
+159 public items: 10 structs, 6 enums, 143 functions, and one `Error`
+implementation. Of the 143 functions, 13 touch the disk, three take a caller's
+stream (two of the three also touch the disk), and the other 129 perform
+nothing.
 
 This package adds no format arithmetic of its own. Nothing here opens a socket,
 reads the environment or consults a clock.
@@ -114,7 +109,7 @@ send it to a stream.
 
 ## The guard
 
-```novo
+```novo ignore
 pub fn judge(g: ArcGuard, m: ArcMember) -> (ArcGuard, ArcVerdict) []
 
 pub enum ArcVerdict
@@ -178,11 +173,12 @@ most members — and switches for restoring modes and for overwriting.
 
 ## The rules a user needs
 
-1. **A zip is buffered in both directions, and a tar is not.** A zip's index is
+1. **A zip is buffered when it is read, and a tar is not.** A zip's index is
    at the end: there is no way to know what its first entry is called until the
-   whole archive has arrived, and no way to write its central directory until
-   every entry's offset is known. `arcfmt.is_streamable` is that fact as a
-   value, so a caller who cannot afford the memory picks a tar.
+   whole archive has arrived. `arcfmt.is_streamable` is that fact as a value,
+   so a caller who cannot afford the memory picks a tar. Writing a zip holds
+   one file at a time, because an entry is compressed whole before its header
+   can say how long it is.
 2. **`arcread.extract_from` is what makes a network download need no temporary
    file.** A `.tar.gz` is decompressed and written member by member as it
    arrives, and the archive is never on disk at all.
@@ -206,6 +202,24 @@ most members — and switches for restoring modes and for overwriting.
    [brotli-nv](https://novo-lang.org/packages/brotli-nv).
 6. **`arcfmt.extension_disagrees` exists because a file's name and its first
    bytes can disagree.** `arcfmt.detect` takes both.
+7. **Skipping and refusing cover every rule the guard has**, the limits
+   included. A refusal is an error, and the report of a skipping extraction
+   names each member it dropped and why.
+8. **The first bad member is fatal under the default policy, and nothing after
+   it is read.** A member the pipeline cannot read past, a tar entry of a kind
+   tar-nv does not follow, stops a skipping extraction too, and
+   `arcread.stopped_early` says so.
+9. **A tar is complete at its two zero blocks, and the codec's own check is
+   still made.** The bytes after them are read through the codec, so a
+   `.tar.gz` with a damaged trailer is a fault and not a success.
+10. **`create_file` answers how many members it archived.** The same number is
+    in `arclist.count` of the result.
+11. **The walk sorts the whole list by the byte value of the name**, so
+    `a.txt` comes before `a/b`. Directory members come before what is in them
+    because a name sorts before the names it is a prefix of.
+12. **Modes are normalised to 0644 for a file and 0755 for a directory**, so an
+    executable in the tree is not executable in the archive unless
+    `arcwrite.with_preserve` is on.
 
 The faults are `ArcNotAnArchive(offset)`, `ArcCorrupt(member, offset)`,
 `ArcTruncated(member)`, `ArcCodecUnavailable(codec)`,
@@ -216,26 +230,31 @@ found)`, `ArcDiskFailed(path)`, `ArcRootUnusable(path)`,
 into the archive being wrong, the machine being wrong, and the caller's own
 policy having spoken.
 
-## What this package needs from the standard library
+## What the disk layer does
 
-`std.fs` today has no `chmod`, no `stat`, no `symlink` and no `readlink`. Three
-consequences follow, and each is a limit of the implementation rather than of
-the design.
+Every call that touches the disk is a call of `std.fs`, so the package's
+effect rows stay `[fs]` and the caller's stream.
 
-- `fs.is_file` answers true for a symbolic link to a file, and `fs.is_dir`
-  answers true for a link to a directory, so `arcwalk.walk` **follows** every
-  link. A tree containing a link to its own parent walks until the depth bound
-  stops it. `arcwalk.with_max_depth` is that bound, and it is a bound rather
-  than a fix.
-- `arcguard`'s mode and time restoration have nothing to call.
-- `arcwrite` cannot read a file's real mode, so `with_preserve` preserves
-  nothing today.
-
-The interface is written as though the primitives existed, because the signature
-*is* the design and changing it later would break every consumer. What is
-missing is `fs.is_symlink`, `fs.read_link`, `fs.symlink`, `fs.file_mode`,
-`fs.set_file_mode` and `fs.file_mtime`, and each is reported against the
-toolchain rather than worked around here.
+- **A file is written with `fs.write` and then `fs.append`** for each chunk
+  that arrives, so nothing larger than a chunk is held. An archive on disk is
+  read through a read-only mapping and handed to the pipeline in 256 KiB
+  pieces.
+- **A symbolic link is detected with `fs.is_symlink` and written with
+  `fs.symlink`.** The walk archives a link as a link and does not follow it
+  unless `ArcWalkOptions.follow_symlinks` is set; `max_depth` bounds a walk
+  that does follow one.
+- **Before a member is written, every directory above it is checked with
+  `fs.is_symlink`.** The guard knows the links this extraction made. This check
+  catches the link that was already on the disk, which no archive and no guard
+  could know about.
+- **A hard link is written as a copy of the member it names**, which must have
+  been extracted before it. `std.fs` has no `link`.
+- **Modes and times are restored with `fs.set_file_mode` and
+  `fs.set_file_mtime`** only when the policy asks. A directory's are applied
+  once the extraction is over, last created first, so the files written into
+  it do not disturb them.
+- **A normal member is written with the default permissions of the process**;
+  the mode the archive carries is applied only by `with_modes`.
 
 ## What is not included
 
@@ -251,11 +270,11 @@ toolchain rather than worked around here.
 
 | Package | What it supplies |
 | --- | --- |
-| [tar-nv](https://novo-lang.org/packages/tar-nv) | The tar format. `arcread` drives its event reader — `reader`, `feed`, `finish` — so each member is written as its bytes arrive and nothing bigger than a chunk is held. `arclist` uses `tarread.list`. `arcwrite` drives `tarwrite`, with headers from `tarheader` and `tarheader.fits_ustar` deciding when PAX records are needed. The long-name and extended-header forms are resolved inside tar-nv, so this package carries none of that. |
-| [zip-nv](https://novo-lang.org/packages/zip-nv) | The zip format. `arcread` uses `zipdir.find_end` and `parse_directory`, then `zipread.local_header_range`, `parse_local`, `check_local`, `data_range` and `decode_entry`. `zipread.read_forwards` is the fallback when a zip arrives over a stream. `arcwrite` drives `zipwrite`. `zipentry.is_safe_name` is a second opinion beside the guard here, not a substitute: it cannot see the link escape either. |
-| [flate-nv](https://novo-lang.org/packages/flate-nv) | gzip, through `inflate` and `deflate`. Its `crc32_of` is the checksum zip entries carry, so this package needs no separate CRC dependency. |
-| [zstd-nv](https://novo-lang.org/packages/zstd-nv) | `.tar.zst`. |
-| [lz4-nv](https://novo-lang.org/packages/lz4-nv) | `.tar.lz4`. |
+| [tar-nv](https://novo-lang.org/packages/tar-nv) | The tar format. `arcpump` drives its event reader — `reader`, `feed`, `finish` — so each member is written as its bytes arrive and nothing bigger than a chunk is held. `arcpack` drives `tarwrite`, with headers from `tarheader`; the writer emits PAX records when a field does not fit USTAR. The long-name and extended-header forms are resolved inside tar-nv, so this package carries none of that. |
+| [zip-nv](https://novo-lang.org/packages/zip-nv) | The zip format. `arcpump` uses `zipread.open`, then `parse_local`, `data_range` and `decode_entry` for each entry the directory lists. `arcpack` drives `zipwrite`, handing it each entry whole. `zipentry.is_safe_name` is a second opinion beside the guard here, not a substitute: it cannot see the link escape either. |
+| [flate-nv](https://novo-lang.org/packages/flate-nv) | gzip, through `inflate` and `deflate`, and the deflate of a zip entry. Its `crc32_of` is the checksum zip entries carry, so this package needs no separate CRC dependency. |
+| [zstd-nv](https://novo-lang.org/packages/zstd-nv) | `.tar.zst`, through `zstddec` and `zstdenc`. |
+| [lz4-nv](https://novo-lang.org/packages/lz4-nv) | `.tar.lz4`, through `lz4read` and `lz4write`. |
 
 ## The reference implementation
 
@@ -269,20 +288,13 @@ CVE-2007-4559. The
 supplied most of `tests/arcguard_tests.nv`'s corpus. GNU tar's manual for the
 ordering and permission conventions.
 
-## Implementation status
-
-Every body is a `todo()`.
-
-| Module | Surface | Implemented |
-| --- | --- | --- |
-| `arcerr` | 1 enum, 5 functions, `impl Error for ArcFault` | no |
-| `arcfmt` | 2 enums, 1 struct, 16 functions | no |
-| `arcguard` | 2 structs, 1 enum, 27 functions | no |
-| `arcmember` | 1 enum, 1 struct, 21 functions | no |
-| `arclist` | 1 struct, 13 functions | no |
-| `arcread` | 1 struct, 13 functions | no |
-| `arcwalk` | 1 struct, 12 functions | no |
-| `arcwrite` | 1 struct, 18 functions | no |
+The test suite runs GNU tar, gzip, zstd and Info-ZIP: trees they archive are
+extracted by this package, trees this package archives are listed, tested and
+extracted by them, and `diff -r` compares the results. Python's `tarfile` and
+`zipfile` write the archives the system tools refuse to: names that climb out,
+links that point out, links the extraction has just made, entry kinds that
+cannot be written. A machine without the tools skips the tests that need
+them.
 
 ## Licence
 

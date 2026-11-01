@@ -5,6 +5,70 @@ All notable changes to archive-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-11-01
+
+Every body is written. The signatures are the ones of 0.0.2, with the
+additions and the decisions below. The dependencies are the releases with
+bodies: tar-nv `^0.1.0`, zip-nv `^0.1.0`, flate-nv `^0.1.1`, zstd-nv `^0.1.0`
+and lz4-nv `^0.1.0`.
+
+### Added
+
+- `arcpump`, an archive as a stream of members and their bytes with nothing
+  performed: it decides the format from the first 512 bytes, undoes the outer
+  codec of a tar, runs tar-nv's reader, and keeps a zip until its directory can
+  be read. `arclist` and `arcread` are written on it.
+- `arcpack`, the other direction: members and their bytes in, archive bytes out,
+  one member at a time. `arcwrite` is written on it, so `build`,
+  `create_file` and `write_to` make the same bytes.
+- `arcguard.with_hardlinks`, `with_times`, `allows_hardlinks` and
+  `restores_times`, which the policy fields had no function for.
+- A test suite of 10 files at 100% line coverage of `src/`. One suite runs GNU
+  tar, gzip, zstd and Info-ZIP both ways and compares trees with `diff -r`.
+  Another builds, with Python's `tarfile` and `zipfile`, the archives the system
+  tools refuse to write: names that climb out, absolute names, links that point
+  out, a member under a link the extraction has just made, a link already on the
+  disk, hard links out of the root, bombs, damaged and cut archives, and entry
+  kinds that cannot be written.
+
+### Changed
+
+- `arcguard.permissive()` turns on symbolic links and hard links, as its comment
+  said; `defaults()` writes none. A link whose target leaves the root is refused
+  under both.
+- The target of a symbolic link is read from the directory the link is in. A
+  `..` that stays inside the root is allowed, and one that climbs out, an
+  absolute target and an empty one are refused. A hard link's target is judged
+  by the rules for a member name.
+- Every rule the guard has, the limits included, is a refusal under a refusing
+  policy and a skip under a skipping one. A refusal is the fault
+  `ArcMemberRefused`, or `ArcUnwritableKind` for a device, a FIFO or a socket.
+- A parent directory that is a symbolic link on the disk stops the member, which
+  a guard that only remembers what this extraction made cannot see.
+- A hard link is written as a copy of the member it names, which must have been
+  extracted before it, because `std.fs` has no `link`.
+- A directory's mode and time are applied once the extraction is over, so that
+  the files written into it do not disturb them.
+- `arcwrite.create_file` and `create_file_as` answer the number of members
+  archived.
+- A zip is written one entry at a time with its directory last, so `write_to`
+  holds one file in memory and not the archive.
+- `arcwalk.walk` fails with `ArcLimitExceeded` when a depth, size or entry limit
+  is passed, and with `ArcRootUnusable` when the root is not a directory; it no
+  longer stops silently. It archives a symbolic link as a link, which
+  `std.fs.is_symlink` now makes possible, and sorts the whole list by the byte
+  value of the name.
+- `arcwrite.archived_mode` is 0644 for every file and 0755 for every directory
+  unless `preserve` is on, as the interface said; an executable is not
+  executable in a default archive.
+- A tar is complete at its two zero blocks, and the bytes after them are read
+  through the codec so that its checksum is verified.
+- The test of the link escape wrote a symbolic link to `/etc` and expected the
+  guard to write it, which contradicts the test of a link whose target leaves
+  the root. The first now links to a directory inside the root.
+- The README no longer says that `std.fs` has no `chmod`, `stat`, `symlink` or
+  `readlink`; it has all of them.
+
 ## 0.0.2 — 2026-09-12
 
 ### Changed — The README is rewritten in plain technical-writer prose; no signature changed.
