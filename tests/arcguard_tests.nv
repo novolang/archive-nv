@@ -119,8 +119,8 @@ fn test_the_link_escape_a_textual_check_cannot_see() [io]
     let p = arcguard.with_symlinks(arcguard.permissive(), true)
     let g = arcguard.guard("/srv/unpack", p)
 
-    test.case("the link itself is written, because its own name is safe")
-    let (g2, v1) = arcguard.judge(g, arcmember.symlink("a", "/etc"))
+    test.case("the link itself is written, because its own name and its target are safe")
+    let (g2, v1) = arcguard.judge(g, arcmember.symlink("a", "sub"))
     test.assert(arcguard.verdict_name(v1) == "write")
 
     test.case("and the member UNDER it is refused, though its name is innocent")

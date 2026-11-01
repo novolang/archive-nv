@@ -174,7 +174,10 @@ pub struct ArcGuard
 //     println("${arcguard.max_members_of(p)}")
 // ```
 pub fn defaults() -> ArcPolicy []
-    todo("archive-nv.arcguard.defaults")
+    ArcPolicy { refuse_on_bad_member: true, allow_symlinks: false, allow_hardlinks: false,
+                restore_modes: false, restore_times: false, overwrite: false,
+                max_member_bytes: 1073741824, max_total_bytes: 8589934592, max_members: 100000,
+                max_depth: 64, max_component_bytes: 255 }
 
 // The permissive policy: links and modes and times restored, overwrite
 // on, limits off.
@@ -195,7 +198,10 @@ pub fn defaults() -> ArcPolicy []
 //     println("${arcguard.max_members_of(p)}")
 // ```
 pub fn permissive() -> ArcPolicy []
-    todo("archive-nv.arcguard.permissive")
+    ArcPolicy { refuse_on_bad_member: true, allow_symlinks: true, allow_hardlinks: true,
+                restore_modes: true, restore_times: true, overwrite: true,
+                max_member_bytes: -1, max_total_bytes: -1, max_members: -1,
+                max_depth: -1, max_component_bytes: -1 }
 
 // The policy with `refuse_on_bad_member` set.
 //
@@ -207,7 +213,17 @@ pub fn permissive() -> ArcPolicy []
 //     println("${arcguard.refuses(p)}")
 // ```
 pub fn with_refuse(p: ArcPolicy, on: Bool) -> ArcPolicy []
-    todo("archive-nv.arcguard.with_refuse")
+    ArcPolicy { refuse_on_bad_member: on,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: p.restore_modes,
+        restore_times: p.restore_times,
+        overwrite: p.overwrite,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
 
 // The policy with symbolic links allowed or not.
 //
@@ -219,7 +235,17 @@ pub fn with_refuse(p: ArcPolicy, on: Bool) -> ArcPolicy []
 //     println("${arcguard.allows_symlinks(p)}")
 // ```
 pub fn with_symlinks(p: ArcPolicy, on: Bool) -> ArcPolicy []
-    todo("archive-nv.arcguard.with_symlinks")
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: on,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: p.restore_modes,
+        restore_times: p.restore_times,
+        overwrite: p.overwrite,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
 
 // The policy with the mode bits restored or not.
 //
@@ -231,7 +257,17 @@ pub fn with_symlinks(p: ArcPolicy, on: Bool) -> ArcPolicy []
 //     println("${arcguard.restores_modes(p)}")
 // ```
 pub fn with_modes(p: ArcPolicy, on: Bool) -> ArcPolicy []
-    todo("archive-nv.arcguard.with_modes")
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: on,
+        restore_times: p.restore_times,
+        overwrite: p.overwrite,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
 
 // The policy with overwrite allowed or not.
 //
@@ -243,7 +279,17 @@ pub fn with_modes(p: ArcPolicy, on: Bool) -> ArcPolicy []
 //     println("${arcguard.overwrites(p)}")
 // ```
 pub fn with_overwrite(p: ArcPolicy, on: Bool) -> ArcPolicy []
-    todo("archive-nv.arcguard.with_overwrite")
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: p.restore_modes,
+        restore_times: p.restore_times,
+        overwrite: on,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
 
 // The policy with the four size limits set.  `-1` turns one off.
 //
@@ -260,7 +306,85 @@ pub fn with_overwrite(p: ArcPolicy, on: Bool) -> ArcPolicy []
 // ```
 pub fn with_limits(p: ArcPolicy, max_member: Int, max_total: Int, max_members: Int,
                    max_depth: Int) -> ArcPolicy []
-    todo("archive-nv.arcguard.with_limits")
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: p.restore_modes,
+        restore_times: p.restore_times,
+        overwrite: p.overwrite,
+        max_member_bytes: max_member,
+        max_total_bytes: max_total,
+        max_members: max_members,
+        max_depth: max_depth,
+        max_component_bytes: p.max_component_bytes }
+
+// The policy with hard links allowed or not.
+//
+// A hard link is written as a copy of the member it names, which must
+// have been extracted before it, and its target is judged by the rules
+// for a member name.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.allows_hardlinks(arcguard.with_hardlinks(arcguard.defaults(), true))}")   // true
+// ```
+pub fn with_hardlinks(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: on,
+        restore_modes: p.restore_modes,
+        restore_times: p.restore_times,
+        overwrite: p.overwrite,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
+
+// The policy with modification times restored or not.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.restores_times(arcguard.with_times(arcguard.defaults(), true))}")   // true
+// ```
+pub fn with_times(p: ArcPolicy, on: Bool) -> ArcPolicy []
+    ArcPolicy { refuse_on_bad_member: p.refuse_on_bad_member,
+        allow_symlinks: p.allow_symlinks,
+        allow_hardlinks: p.allow_hardlinks,
+        restore_modes: p.restore_modes,
+        restore_times: on,
+        overwrite: p.overwrite,
+        max_member_bytes: p.max_member_bytes,
+        max_total_bytes: p.max_total_bytes,
+        max_members: p.max_members,
+        max_depth: p.max_depth,
+        max_component_bytes: p.max_component_bytes }
+
+// Whether the policy writes hard links.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.allows_hardlinks(arcguard.defaults())}")   // false
+// ```
+pub fn allows_hardlinks(p: ArcPolicy) -> Bool []
+    p.allow_hardlinks
+
+// Whether the policy restores modification times.
+//
+// ```novo
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcguard.restores_times(arcguard.defaults())}")   // false
+// ```
+pub fn restores_times(p: ArcPolicy) -> Bool []
+    p.restore_times
 
 // Whether the policy refuses rather than skips.
 //
@@ -272,7 +396,7 @@ pub fn with_limits(p: ArcPolicy, max_member: Int, max_total: Int, max_members: I
 //     println("${strict}")
 // ```
 pub fn refuses(p: ArcPolicy) -> Bool []
-    todo("archive-nv.arcguard.refuses")
+    p.refuse_on_bad_member
 
 // Whether the policy writes symbolic links.
 //
@@ -284,7 +408,7 @@ pub fn refuses(p: ArcPolicy) -> Bool []
 //     println("${links}")
 // ```
 pub fn allows_symlinks(p: ArcPolicy) -> Bool []
-    todo("archive-nv.arcguard.allows_symlinks")
+    p.allow_symlinks
 
 // Whether the policy restores mode bits.
 //
@@ -296,7 +420,7 @@ pub fn allows_symlinks(p: ArcPolicy) -> Bool []
 //     println("${modes}")
 // ```
 pub fn restores_modes(p: ArcPolicy) -> Bool []
-    todo("archive-nv.arcguard.restores_modes")
+    p.restore_modes
 
 // Whether the policy overwrites an existing file.
 //
@@ -308,7 +432,7 @@ pub fn restores_modes(p: ArcPolicy) -> Bool []
 //     println("${over}")
 // ```
 pub fn overwrites(p: ArcPolicy) -> Bool []
-    todo("archive-nv.arcguard.overwrites")
+    p.overwrite
 
 // The policy's member ceiling, or `-1`.
 //
@@ -319,7 +443,7 @@ pub fn overwrites(p: ArcPolicy) -> Bool []
 //     println("${arcguard.max_members_of(arcguard.defaults())}")
 // ```
 pub fn max_members_of(p: ArcPolicy) -> Int []
-    todo("archive-nv.arcguard.max_members_of")
+    p.max_members
 
 // The policy's total-byte budget, or `-1`.
 //
@@ -330,7 +454,7 @@ pub fn max_members_of(p: ArcPolicy) -> Int []
 //     println("${arcguard.max_total_bytes_of(arcguard.defaults())}")
 // ```
 pub fn max_total_bytes_of(p: ArcPolicy) -> Int []
-    todo("archive-nv.arcguard.max_total_bytes_of")
+    p.max_total_bytes
 
 // A guard rooted at a path, with a policy.
 //
@@ -346,7 +470,7 @@ pub fn max_total_bytes_of(p: ArcPolicy) -> Int []
 //     println(arcguard.root_of(g))
 // ```
 pub fn guard(root: Str, p: ArcPolicy) -> ArcGuard []
-    todo("archive-nv.arcguard.guard")
+    ArcGuard { root: trim_root(root), policy: p, created: [], links: [], seen: 0, total_bytes: 0 }
 
 // The guard's root.
 //
@@ -357,7 +481,7 @@ pub fn guard(root: Str, p: ArcPolicy) -> ArcGuard []
 //     println(arcguard.root_of(arcguard.guard("/srv/unpack/", arcguard.defaults())))
 // ```
 pub fn root_of(g: ArcGuard) -> Str []
-    todo("archive-nv.arcguard.root_of")
+    g.root
 
 // The guard's policy.
 //
@@ -369,7 +493,7 @@ pub fn root_of(g: ArcGuard) -> Str []
 //     println("${arcguard.refuses(arcguard.policy_of(g))}")
 // ```
 pub fn policy_of(g: ArcGuard) -> ArcPolicy []
-    todo("archive-nv.arcguard.policy_of")
+    g.policy
 
 // THE FUNCTION: what to do with one member, and the guard that
 // remembers it.
@@ -393,7 +517,26 @@ pub fn policy_of(g: ArcGuard) -> ArcPolicy []
 //     println(arcguard.verdict_name(v))
 // ```
 pub fn judge(g: ArcGuard, m: arcmember.ArcMember) -> (ArcGuard, ArcVerdict) []
-    todo("archive-nv.arcguard.judge")
+    let g1 = ArcGuard { root: g.root, policy: g.policy, created: g.created, links: g.links,
+                        seen: g.seen + 1, total_bytes: g.total_bytes }
+    let why = refusal(g1, m)
+    if str.len(why) > 0
+        return (g1, unwelcome(g1.policy, why, m.name))
+    let name = normalise(m.name)
+    let dest = g1.root + "/" + name
+    var created = g1.created[:]
+    var links = g1.links[:]
+    var total = g1.total_bytes
+    if m.kind == ArcDirectory
+        created = with_dirs(created, name, true)
+    else if m.kind == ArcFile
+        created = with_dirs(created, name, false)
+        total = total + max_int(m.size, 0)
+    else
+        links = with_link(links, name)
+    (ArcGuard { root: g1.root, policy: g1.policy, created: created, links: links, seen: g1.seen,
+                total_bytes: total },
+                ArcWrite(dest))
 
 // The same decision for a member NAME alone, with no guard and no
 // state.
@@ -411,7 +554,7 @@ pub fn judge(g: ArcGuard, m: arcmember.ArcMember) -> (ArcGuard, ArcVerdict) []
 //     println("${ok}")
 // ```
 pub fn name_is_safe(member: Str) -> Bool []
-    todo("archive-nv.arcguard.name_is_safe")
+    name_problem(member) == ""
 
 // The path a member name would be written to under a root, or `""`
 // when the four textual rules refuse it.
@@ -427,7 +570,9 @@ pub fn name_is_safe(member: Str) -> Bool []
 //     println(arcguard.destination("/srv/unpack", "src/main.nv"))
 // ```
 pub fn destination(root: Str, member: Str) -> Str []
-    todo("archive-nv.arcguard.destination")
+    if name_problem(member) != ""
+        return ""
+    trim_root(root) + "/" + normalise(member)
 
 // A member name with its separators normalised, its `.` segments
 // dropped, and its trailing separator removed — and NOTHING else.
@@ -445,7 +590,12 @@ pub fn destination(root: Str, member: Str) -> Str []
 //     println(arcguard.normalise("./src//main.nv"))
 // ```
 pub fn normalise(member: Str) -> Str []
-    todo("archive-nv.arcguard.normalise")
+    let swapped = str.replace(member, "\\", "/")
+    var kept: [Str] = []
+    for part in str.split(swapped, "/")
+        if part != "" and part != "."
+            list.push(kept, part)
+    str.join(kept, "/")
 
 // How deep a member name nests: `a/b/c` is 3.
 //
@@ -456,7 +606,10 @@ pub fn normalise(member: Str) -> Str []
 //     println("${arcguard.depth_of("src/main/deep.nv")}")
 // ```
 pub fn depth_of(member: Str) -> Int []
-    todo("archive-nv.arcguard.depth_of")
+    let n = normalise(member)
+    if str.len(n) == 0
+        return 0
+    list.len(str.split(n, "/"))
 
 // The name of a verdict: `write`, `skip`, `refuse`.
 //
@@ -467,7 +620,10 @@ pub fn depth_of(member: Str) -> Int []
 //     println(arcguard.verdict_name(ArcWrite("/srv/unpack/a")))
 // ```
 pub fn verdict_name(v: ArcVerdict) -> Str []
-    todo("archive-nv.arcguard.verdict_name")
+    match v
+        ArcWrite(_)     => "write"
+        ArcSkip(_, _)   => "skip"
+        ArcRefuse(_, _) => "refuse"
 
 // The path a verdict names, or `""` when it names none.
 //
@@ -478,7 +634,9 @@ pub fn verdict_name(v: ArcVerdict) -> Str []
 //     println(arcguard.verdict_path(ArcWrite("/srv/unpack/a")))
 // ```
 pub fn verdict_path(v: ArcVerdict) -> Str []
-    todo("archive-nv.arcguard.verdict_path")
+    match v
+        ArcWrite(p) => p
+        _           => ""
 
 // The reason a verdict gives, or `""` for `ArcWrite`.
 //
@@ -489,7 +647,10 @@ pub fn verdict_path(v: ArcVerdict) -> Str []
 //     println(arcguard.verdict_reason(ArcSkip("a device node", "dev/null")))
 // ```
 pub fn verdict_reason(v: ArcVerdict) -> Str []
-    todo("archive-nv.arcguard.verdict_reason")
+    match v
+        ArcWrite(_)       => ""
+        ArcSkip(why, _)   => why
+        ArcRefuse(why, _) => why
 
 // The fault a refusing verdict would be reported as.
 //
@@ -506,7 +667,9 @@ pub fn verdict_reason(v: ArcVerdict) -> Str []
 //         None    => println("nothing to report")
 // ```
 pub fn fault_of(v: ArcVerdict) -> ?arcerr.ArcFault []
-    todo("archive-nv.arcguard.fault_of")
+    match v
+        ArcRefuse(why, member) => Some(ArcMemberRefused(member, why))
+        _                      => None
 
 // How many members this guard has judged.
 //
@@ -517,7 +680,7 @@ pub fn fault_of(v: ArcVerdict) -> ?arcerr.ArcFault []
 //     println("${arcguard.seen(arcguard.guard("/srv/unpack", arcguard.defaults()))}")
 // ```
 pub fn seen(g: ArcGuard) -> Int []
-    todo("archive-nv.arcguard.seen")
+    g.seen
 
 // How many bytes the accepted members sum to.
 //
@@ -532,4 +695,135 @@ pub fn seen(g: ArcGuard) -> Int []
 //     println("${arcguard.accepted_bytes(g)}")
 // ```
 pub fn accepted_bytes(g: ArcGuard) -> Int []
-    todo("archive-nv.arcguard.accepted_bytes")
+    g.total_bytes
+
+fn max_int(a: Int, b: Int) -> Int
+    if a > b
+        return a
+    b
+
+// The root without trailing separators and with forward slashes.
+fn trim_root(root: Str) -> Str
+    var r = str.replace(root, "\\", "/")
+    while str.ends_with(r, "/")
+        r = str.slice(r, 0, str.len(r) - 1)
+    r
+
+// What is wrong with a member name by the textual rules, as a sentence,
+// or nothing.
+fn name_problem(member: Str) -> Str
+    if str.contains(member, "\0")
+        return "the name contains a NUL"
+    let swapped = str.replace(member, "\\", "/")
+    if str.starts_with(swapped, "/")
+        return "the name is absolute"
+    if str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and is_letter(str.byte_at(swapped, 0) ?? 0)
+        return "the name starts with a drive letter"
+    for part in str.split(swapped, "/")
+        if part == ".."
+            return "the name has a .. segment"
+    if str.len(normalise(member)) == 0
+        return "the name is empty"
+    ""
+
+fn is_letter(b: Int) -> Bool
+    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z'
+
+// The sentence that stops a member, or nothing when the member may be
+// written.  Every rule is here and nowhere else.
+fn refusal(g: ArcGuard, m: ArcMember) -> Str
+    let p = g.policy
+    let textual = name_problem(m.name)
+    if str.len(textual) > 0
+        return textual
+    let name = normalise(m.name)
+    match m.kind
+        ArcOther    =>
+            return "a member of this kind cannot be written to a disk"
+        ArcSymlink  =>
+            if not p.allow_symlinks
+                return "the policy writes no symbolic links"
+            let t = link_problem(name, m.link_target)
+            if str.len(t) > 0
+                return t
+        ArcHardlink =>
+            if not p.allow_hardlinks
+                return "the policy writes no hard links"
+            let t = name_problem(m.link_target)
+            if str.len(t) > 0
+                return "the link target: " + t
+        _           => 0
+    let under = link_above(g.links, name)
+    if str.len(under) > 0
+        return "the member lies below the link ${under}, which this extraction wrote"
+    if p.max_depth >= 0 and depth_of(name) > p.max_depth
+        return "the name nests ${depth_of(name)} deep and the limit is ${p.max_depth}"
+    if p.max_component_bytes >= 0
+        for part in str.split(name, "/")
+            if str.len(part) > p.max_component_bytes
+                return "a name component is ${str.len(part)} bytes and the limit is ${p.max_component_bytes}"
+    if p.max_members >= 0 and g.seen > p.max_members
+        return "the archive holds more than ${p.max_members} members"
+    if p.max_member_bytes >= 0 and m.size > p.max_member_bytes
+        return "the member is ${m.size} bytes and the limit is ${p.max_member_bytes}"
+    if p.max_total_bytes >= 0 and m.kind == ArcFile and g.total_bytes + max_int(m.size, 0) > p.max_total_bytes
+        return "the members add up to more than ${p.max_total_bytes} bytes"
+    ""
+
+// Whether a symbolic link's target leaves the root.  The target is read
+// from the directory the link is in, and a `..` that stays inside the root
+// is allowed; an absolute target and a `..` that climbs out are not.
+fn link_problem(name: Str, target: Str) -> Str
+    let swapped = str.replace(target, "\\", "/")
+    if str.len(swapped) == 0
+        return "the link has no target"
+    if str.contains(swapped, "\0")
+        return "the link target contains a NUL"
+    if str.starts_with(swapped, "/") or str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and is_letter(str.byte_at(swapped, 0) ?? 0)
+        return "the link target is absolute"
+    var depth = depth_of(name) - 1
+    for part in str.split(swapped, "/")
+        if part == ".."
+            depth = depth - 1
+            if depth < 0
+                return "the link target leaves the extraction root"
+        else if part != "" and part != "."
+            depth = depth + 1
+    ""
+
+// The link, among those written, that is the member's name or a parent of
+// it, or nothing.
+fn link_above(links: [Str], name: Str) -> Str
+    for link in links
+        if name == link or str.starts_with(name, link + "/")
+            return link
+    ""
+
+// The verdict for a member the rules stop: a refusal, or a skip when the
+// policy lets the extraction carry on.
+fn unwelcome(p: ArcPolicy, why: Str, member: Str) -> ArcVerdict
+    if p.refuse_on_bad_member
+        return ArcRefuse(why, member)
+    ArcSkip(why, member)
+
+// The created directories with a member's parents, and the member itself
+// when it is a directory.
+fn with_dirs(created: [Str], name: Str, include_self: Bool) -> [Str]
+    var out = created[:]
+    let parts = str.split(name, "/")
+    var prefix = ""
+    for part in list.take(parts, list.len(parts) - 1)
+        if prefix == ""
+            prefix = part
+        else
+            prefix = prefix + "/" + part
+        if not list.contains(out, prefix)
+            list.push(out, prefix)
+    if include_self and not list.contains(out, name)
+        list.push(out, name)
+    out
+
+fn with_link(links: [Str], name: Str) -> [Str]
+    var out = links[:]
+    list.push(out, name)
+    out
