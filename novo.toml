@@ -1,15 +1,12 @@
 [package]
 name        = "archive-nv"
-version     = "0.0.2"
-description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# `experimental` because no program outside this repository has used
+# the package yet.
+stability   = "experimental"
 
 # `host`, and `[fs]` is almost the whole of it.
 #
@@ -46,20 +43,20 @@ novo        = ">= 0.8.9"
 # its own: `arclist` and `arcread` drive tar-nv's event reader and
 # zip-nv's range reader, and `arcwrite` drives their writers.  The
 # README names every call.
-tar-nv   = "^0.0.2"
-zip-nv   = "^0.0.3"
+tar-nv   = "^0.1.0"
+zip-nv   = "^0.1.0"
 
 # The codecs, by registry range.  Each is `core` and each is optional
 # to a caller only in the sense that a caller may never open a file
 # that uses it — the dependency is unconditional, because a program
 # that cannot open a `.tar.zst` somebody sends it is a program that
 # fails at the worst moment.
-flate-nv = "^0.0.2"
-zstd-nv  = "^0.0.1"
-lz4-nv   = "^0.0.1"
+flate-nv = "^0.1.1"
+zstd-nv  = "^0.1.0"
+lz4-nv   = "^0.1.0"
 
-# NOT brotli-nv: it is staged but not on the registry (checked
-# 2026-09-12).  `ArcBrotli` is recognised by extension and by magic and
-# answered as `ArcCodecUnavailable` from the header, before a byte is
-# read — parquet-nv's answer for SNAPPY.  The dependency goes in the day
+# NOT brotli-nv: it is still an interface release on the registry.
+# `ArcBrotli` is recognised by extension and answered as
+# `ArcCodecUnavailable` from the header, before a byte is read —
+# parquet-nv's answer for SNAPPY.  The dependency goes in the day
 # the package publishes; nothing else in the interface changes.
