@@ -27,14 +27,15 @@
 // forty-gigabyte tree uploaded to an object store never touches the
 // disk twice: `arcwalk` yields members, tar-nv's writer emits blocks,
 // flate-nv's deflater compresses them, and each chunk goes straight
-// into the caller's `Write[e]`.  Only a ZIP needs the whole thing
-// first, because its index is at the end and its entries' offsets are
-// not known until they are written — which the function says rather
-// than hides.
+// into the caller's `Write[e]`.  A ZIP is written the same way, one
+// entry at a time with its bytes held until the entry is complete,
+// because the entry is the unit it compresses; its central directory
+// follows the last entry.
 
 use arcerr
 use arcfmt
 use arcmember
+use arcpack
 use arcwalk
 
 // How an archive is written.
@@ -69,7 +70,11 @@ pub struct ArcOptions
 //     println("${arcwrite.level_of(arcwrite.options())}")
 // ```
 pub fn options() -> ArcOptions []
-    todo("archive-nv.arcwrite.options")
+    ArcOptions { level: -1,
+        preserve: false,
+        entry_codec: ArcGzip,
+        store_incompressible: true,
+        prefix: "" }
 
 // The options with a compression level.
 //
@@ -80,7 +85,11 @@ pub fn options() -> ArcOptions []
 //     println("${arcwrite.level_of(arcwrite.with_level(arcwrite.options(), 9))}")
 // ```
 pub fn with_level(o: ArcOptions, level: Int) -> ArcOptions []
-    todo("archive-nv.arcwrite.with_level")
+    ArcOptions { level: level,
+        preserve: o.preserve,
+        entry_codec: o.entry_codec,
+        store_incompressible: o.store_incompressible,
+        prefix: o.prefix }
 
 // The options with modes and times preserved.
 //
@@ -95,7 +104,11 @@ pub fn with_level(o: ArcOptions, level: Int) -> ArcOptions []
 //     println("${arcwrite.preserves(arcwrite.with_preserve(arcwrite.options(), true))}")
 // ```
 pub fn with_preserve(o: ArcOptions, on: Bool) -> ArcOptions []
-    todo("archive-nv.arcwrite.with_preserve")
+    ArcOptions { level: o.level,
+        preserve: on,
+        entry_codec: o.entry_codec,
+        store_incompressible: o.store_incompressible,
+        prefix: o.prefix }
 
 // The options with a member-name prefix.
 //
@@ -106,7 +119,11 @@ pub fn with_preserve(o: ArcOptions, on: Bool) -> ArcOptions []
 //     println(arcwrite.prefix_of(arcwrite.with_prefix(arcwrite.options(), "novo-0.8.9")))
 // ```
 pub fn with_prefix(o: ArcOptions, prefix: Str) -> ArcOptions []
-    todo("archive-nv.arcwrite.with_prefix")
+    ArcOptions { level: o.level,
+        preserve: o.preserve,
+        entry_codec: o.entry_codec,
+        store_incompressible: o.store_incompressible,
+        prefix: prefix }
 
 // The options with a zip's per-entry codec.
 //
@@ -119,7 +136,11 @@ pub fn with_prefix(o: ArcOptions, prefix: Str) -> ArcOptions []
 //     println(arcfmt.codec_name(arcwrite.entry_codec_of(o)))
 // ```
 pub fn with_entry_codec(o: ArcOptions, c: arcfmt.ArcCodec) -> ArcOptions []
-    todo("archive-nv.arcwrite.with_entry_codec")
+    ArcOptions { level: o.level,
+        preserve: o.preserve,
+        entry_codec: c,
+        store_incompressible: o.store_incompressible,
+        prefix: o.prefix }
 
 // The compression level, or `-1` for the codec's default.
 //
@@ -130,7 +151,7 @@ pub fn with_entry_codec(o: ArcOptions, c: arcfmt.ArcCodec) -> ArcOptions []
 //     println("${arcwrite.level_of(arcwrite.options())}")
 // ```
 pub fn level_of(o: ArcOptions) -> Int []
-    todo("archive-nv.arcwrite.level_of")
+    o.level
 
 // Whether modes and times are preserved.
 //
@@ -141,7 +162,7 @@ pub fn level_of(o: ArcOptions) -> Int []
 //     println("${arcwrite.preserves(arcwrite.options())}")
 // ```
 pub fn preserves(o: ArcOptions) -> Bool []
-    todo("archive-nv.arcwrite.preserves")
+    o.preserve
 
 // The member-name prefix, or `""`.
 //
@@ -152,7 +173,7 @@ pub fn preserves(o: ArcOptions) -> Bool []
 //     println(arcwrite.prefix_of(arcwrite.options()))
 // ```
 pub fn prefix_of(o: ArcOptions) -> Str []
-    todo("archive-nv.arcwrite.prefix_of")
+    o.prefix
 
 // A zip's per-entry codec.
 //
@@ -164,7 +185,7 @@ pub fn prefix_of(o: ArcOptions) -> Str []
 //     println(arcfmt.codec_name(arcwrite.entry_codec_of(arcwrite.options())))
 // ```
 pub fn entry_codec_of(o: ArcOptions) -> arcfmt.ArcCodec []
-    todo("archive-nv.arcwrite.entry_codec_of")
+    o.entry_codec
 
 // Archive a directory tree into a file.
 //
@@ -183,7 +204,9 @@ pub fn entry_codec_of(o: ArcOptions) -> arcfmt.ArcCodec []
 // ```
 pub fn create_file(dest: Str, source_dir: Str, w: arcwalk.ArcWalkOptions,
                    o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcwrite.create_file")
+    match arcfmt.of_extension(dest)
+        Some(f) => create_file_as(dest, f, source_dir, w, o)
+        None    => Err(ArcNoSuchFormat("the name ${dest} says no archive format"))
 
 // Archive a directory tree into a file, with the format named.
 //
@@ -205,7 +228,11 @@ pub fn create_file(dest: Str, source_dir: Str, w: arcwalk.ArcWalkOptions,
 // ```
 pub fn create_file_as(dest: Str, f: arcfmt.ArcFormat, source_dir: Str, w: arcwalk.ArcWalkOptions,
                       o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcwrite.create_file_as")
+    let members = arcwalk.walk(source_dir, w)!
+    var sources: [Str] = []
+    for m in members
+        list.push(sources, source_dir + "/" + m.name)
+    create_from_members(dest, f, members, sources, o)
 
 // Archive members a caller assembled, into a file.
 //
@@ -230,7 +257,24 @@ pub fn create_file_as(dest: Str, f: arcfmt.ArcFormat, source_dir: Str, w: arcwal
 // ```
 pub fn create_from_members(dest: Str, f: arcfmt.ArcFormat, members: [arcmember.ArcMember],
                            sources: [Str], o: ArcOptions) -> Result<Int, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcwrite.create_from_members")
+    if list.len(members) != list.len(sources)
+        return Err(ArcNoSuchFormat("${list.len(members)} members and ${list.len(sources)} sources"))
+    var p = arcpack.packer(f, o)!
+    if not fs.write(dest, "")
+        return Err(ArcDiskFailed(dest))
+    for i in 0..list.len(members)
+        let m = members[i]
+        var next = arcpack.begin(p, m)!
+        append_to(dest, next.1)!
+        p = next.0
+        if m.kind == ArcFile
+            p = copy_file(p, sources[i], dest)!
+        let ended = arcpack.end_member(p)!
+        append_to(dest, ended.1)!
+        p = ended.0
+    let last = arcpack.finish(p)!
+    append_to(dest, last)!
+    Ok(arcpack.members_of(p))
 
 // Build an archive of members whose data is already in memory.
 //
@@ -254,7 +298,22 @@ pub fn create_from_members(dest: Str, f: arcfmt.ArcFormat, members: [arcmember.A
 // ```
 pub fn build(f: arcfmt.ArcFormat, members: [arcmember.ArcMember], data: [Bytes],
              o: ArcOptions) -> Result<Bytes, arcerr.ArcFault> []
-    todo("archive-nv.arcwrite.build")
+    if list.len(members) != list.len(data)
+        return Err(ArcNoSuchFormat("${list.len(members)} members and ${list.len(data)} byte buffers"))
+    var p = arcpack.packer(f, o)!
+    var parts: [Bytes] = []
+    for i in 0..list.len(members)
+        let m = sized(members[i], data[i])
+        let (started, head) = arcpack.begin(p, m)!
+        list.push(parts, bytes.clone(head))
+        let (fed, body) = arcpack.data(started, data[i])
+        list.push(parts, bytes.clone(body))
+        let (ended, tail) = arcpack.end_member(fed)!
+        list.push(parts, bytes.clone(tail))
+        p = ended
+    let last = arcpack.finish(p)!
+    list.push(parts, bytes.clone(last))
+    Ok(bytes.concat(parts))
 
 // Archive a directory tree into a caller's stream.
 //
@@ -264,10 +323,9 @@ pub fn build(f: arcfmt.ArcFormat, members: [arcmember.ArcMember], data: [Bytes],
 // codec compresses them, and each chunk goes straight into the writer.
 // A forty-gigabyte tree is never on the disk twice.
 //
-// A ZIP IS BUILT WHOLE FIRST, because its central directory is at the
-// end and carries every entry's offset.  The function does it rather
-// than refusing, and says so here so a caller who cannot afford the
-// memory picks a tar.
+// A ZIP holds one file at a time in memory, because an entry is
+// compressed whole before its header can say how long it is; a file
+// larger than memory belongs in a tar.
 //
 // ```novo
 // use arcwrite
@@ -293,7 +351,20 @@ pub fn build(f: arcfmt.ArcFormat, members: [arcmember.ArcMember], data: [Bytes],
 pub fn write_to<W: Write[e]>(dest: W, f: arcfmt.ArcFormat, source_dir: Str,
                              w: arcwalk.ArcWalkOptions,
                              o: ArcOptions) -> Result<Int, arcerr.ArcFault> [e, fs]
-    todo("archive-nv.arcwrite.write_to")
+    let members = arcwalk.walk(source_dir, w)!
+    var p = arcpack.packer(f, o)!
+    for m in members
+        let started = arcpack.begin(p, m)!
+        send(dest, started.1)!
+        p = started.0
+        if m.kind == ArcFile
+            p = stream_file(p, dest, source_dir + "/" + m.name)!
+        let ended = arcpack.end_member(p)!
+        send(dest, ended.1)!
+        p = ended.0
+    let last = arcpack.finish(p)!
+    send(dest, last)!
+    Ok(arcpack.members_of(p))
 
 // The member name a member would be written under, with the prefix
 // applied.
@@ -310,7 +381,14 @@ pub fn write_to<W: Write[e]>(dest: W, f: arcfmt.ArcFormat, source_dir: Str,
 //     println(arcwrite.archived_name(o, "src/main.nv"))
 // ```
 pub fn archived_name(o: ArcOptions, member: Str) -> Str []
-    todo("archive-nv.arcwrite.archived_name")
+    var prefix = str.replace(o.prefix, "\\", "/")
+    while str.ends_with(prefix, "/")
+        prefix = str.slice(prefix, 0, str.len(prefix) - 1)
+    if str.len(prefix) == 0
+        return member
+    if str.len(member) == 0
+        return prefix
+    prefix + "/" + member
 
 // The mode a member is written with under these options: its own when
 // `preserve` is set, else 0644 for a file and 0755 for a directory.
@@ -327,7 +405,11 @@ pub fn archived_name(o: ArcOptions, member: Str) -> Str []
 //     println("${arcwrite.archived_mode(arcwrite.options(), m)}")
 // ```
 pub fn archived_mode(o: ArcOptions, m: arcmember.ArcMember) -> Int []
-    todo("archive-nv.arcwrite.archived_mode")
+    if o.preserve and m.mode >= 0
+        return m.mode
+    match m.kind
+        ArcDirectory => 493
+        _            => 420
 
 // The modification time a member is written with: its own when
 // `preserve` is set, else 0.
@@ -345,7 +427,9 @@ pub fn archived_mode(o: ArcOptions, m: arcmember.ArcMember) -> Int []
 //     println("${arcwrite.archived_mtime(arcwrite.options(), m)}")
 // ```
 pub fn archived_mtime(o: ArcOptions, m: arcmember.ArcMember) -> Int []
-    todo("archive-nv.arcwrite.archived_mtime")
+    if o.preserve and m.mtime > 0
+        return m.mtime
+    0
 
 // True when a member's own bytes would be stored rather than
 // compressed under these options.
@@ -364,4 +448,90 @@ pub fn archived_mtime(o: ArcOptions, m: arcmember.ArcMember) -> Int []
 //     println("${arcwrite.would_store(arcwrite.options(), m, 100005)}")
 // ```
 pub fn would_store(o: ArcOptions, m: arcmember.ArcMember, compressed_size: Int) -> Bool []
-    todo("archive-nv.arcwrite.would_store")
+    o.store_incompressible and m.size >= 0 and compressed_size >= m.size
+
+// How much of a file goes through the packer in one piece.
+const CHUNK = 1048576
+
+// The member with the size its bytes have.
+fn sized(m: ArcMember, data: Bytes) -> ArcMember
+    match m.kind
+        ArcFile => ArcMember { name: m.name, kind: m.kind, size: bytes.len(data), packed_size: m.packed_size,
+                               mode: m.mode, mtime: m.mtime, link_target: m.link_target, raw_kind: m.raw_kind }
+        _       => m
+
+// Add bytes to the end of the archive file.
+fn append_to(dest: Str, out: Bytes) -> Result<Unit, ArcFault> [fs]
+    if bytes.len(out) == 0
+        return Ok(())
+    if fs.append(dest, bytes.to_str(out))
+        return Ok(())
+    // cov: skip — the append fails only when the disk fills while the archive is written
+    Err(ArcDiskFailed(dest))
+
+// Hand bytes to a caller's stream.
+fn send<W: Write[e]>(dest: W, out: Bytes) -> Result<Unit, ArcFault> [e]
+    if bytes.len(out) == 0
+        return Ok(())
+    match dest.write_all(out)
+        None    => Ok(())
+        Some(_) => Err(ArcDiskFailed("the destination stream"))
+
+// Read a file into the current member in pieces and write what comes out.
+fn copy_file(p: ArcPacker, source: Str, dest: Str) -> Result<ArcPacker, ArcFault> [fs]
+    let size = fs.size(source) ?? -1
+    if size < 0
+        return Err(ArcDiskFailed(source))
+    if size == 0
+        return Ok(p)
+    match fs.mmap_readonly(source)
+        None    => Err(ArcDiskFailed(source))
+        Some(h) =>
+            let view = fs.mmap_bytes(h)
+            var at = 0
+            var cur = p
+            while at < size
+                var stop = at + CHUNK
+                if stop > size
+                    stop = size
+                let (next, out) = arcpack.data(cur, bytes.slice(view, at, stop))
+                cur = next
+                match append_to(dest, out)
+                    Ok(_)  => 0
+                    // cov: skip — the append fails only when the disk fills while the archive is written
+                    Err(f) =>
+                        fs.munmap(h)
+                        return Err(f)
+                at = stop
+            fs.munmap(h)
+            Ok(cur)
+
+// The same, into a caller's stream.
+fn stream_file<W: Write[e]>(p: ArcPacker, dest: W,
+                            source: Str) -> Result<ArcPacker, ArcFault> [e, fs]
+    let size = fs.size(source) ?? -1
+    if size < 0
+        // cov: skip — the file vanished between the walk and the read
+        return Err(ArcDiskFailed(source))
+    if size == 0
+        return Ok(p)
+    match fs.mmap_readonly(source)
+        None    => Err(ArcDiskFailed(source))
+        Some(h) =>
+            let view = fs.mmap_bytes(h)
+            var at = 0
+            var cur = p
+            while at < size
+                var stop = at + CHUNK
+                if stop > size
+                    stop = size
+                let (next, out) = arcpack.data(cur, bytes.slice(view, at, stop))
+                cur = next
+                match send(dest, out)
+                    Ok(_)  => 0
+                    Err(f) =>
+                        fs.munmap(h)
+                        return Err(f)
+                at = stop
+            fs.munmap(h)
+            Ok(cur)

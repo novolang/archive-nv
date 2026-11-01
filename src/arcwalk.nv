@@ -76,7 +76,8 @@ pub struct ArcWalkOptions
 //     println("${arcwalk.max_depth_of(arcwalk.walk_defaults())}")
 // ```
 pub fn walk_defaults() -> ArcWalkOptions []
-    todo("archive-nv.arcwalk.walk_defaults")
+    ArcWalkOptions { include_hidden: true, follow_symlinks: false, max_depth: 64, max_file_bytes: -1,
+                     max_total_bytes: -1, max_entries: -1, include_directories: true }
 
 // The options with hidden entries included or not.
 //
@@ -88,7 +89,13 @@ pub fn walk_defaults() -> ArcWalkOptions []
 //     println("${arcwalk.includes_hidden(o)}")
 // ```
 pub fn with_hidden(o: ArcWalkOptions, on: Bool) -> ArcWalkOptions []
-    todo("archive-nv.arcwalk.with_hidden")
+    ArcWalkOptions { include_hidden: on,
+        follow_symlinks: o.follow_symlinks,
+        max_depth: o.max_depth,
+        max_file_bytes: o.max_file_bytes,
+        max_total_bytes: o.max_total_bytes,
+        max_entries: o.max_entries,
+        include_directories: o.include_directories }
 
 // The options with a depth limit.  `-1` turns it off.
 //
@@ -100,7 +107,13 @@ pub fn with_hidden(o: ArcWalkOptions, on: Bool) -> ArcWalkOptions []
 //     println("${arcwalk.max_depth_of(o)}")
 // ```
 pub fn with_max_depth(o: ArcWalkOptions, depth: Int) -> ArcWalkOptions []
-    todo("archive-nv.arcwalk.with_max_depth")
+    ArcWalkOptions { include_hidden: o.include_hidden,
+        follow_symlinks: o.follow_symlinks,
+        max_depth: depth,
+        max_file_bytes: o.max_file_bytes,
+        max_total_bytes: o.max_total_bytes,
+        max_entries: o.max_entries,
+        include_directories: o.include_directories }
 
 // The options with the three size limits set.  `-1` turns one off.
 //
@@ -113,7 +126,13 @@ pub fn with_max_depth(o: ArcWalkOptions, depth: Int) -> ArcWalkOptions []
 // ```
 pub fn with_limits(o: ArcWalkOptions, max_file: Int, max_total: Int,
                    max_entries: Int) -> ArcWalkOptions []
-    todo("archive-nv.arcwalk.with_limits")
+    ArcWalkOptions { include_hidden: o.include_hidden,
+        follow_symlinks: o.follow_symlinks,
+        max_depth: o.max_depth,
+        max_file_bytes: max_file,
+        max_total_bytes: max_total,
+        max_entries: max_entries,
+        include_directories: o.include_directories }
 
 // Whether hidden entries are included.
 //
@@ -124,7 +143,7 @@ pub fn with_limits(o: ArcWalkOptions, max_file: Int, max_total: Int,
 //     println("${arcwalk.includes_hidden(arcwalk.walk_defaults())}")
 // ```
 pub fn includes_hidden(o: ArcWalkOptions) -> Bool []
-    todo("archive-nv.arcwalk.includes_hidden")
+    o.include_hidden
 
 // The depth limit, or `-1`.
 //
@@ -135,7 +154,7 @@ pub fn includes_hidden(o: ArcWalkOptions) -> Bool []
 //     println("${arcwalk.max_depth_of(arcwalk.walk_defaults())}")
 // ```
 pub fn max_depth_of(o: ArcWalkOptions) -> Int []
-    todo("archive-nv.arcwalk.max_depth_of")
+    o.max_depth
 
 // The entry limit, or `-1`.
 //
@@ -146,7 +165,7 @@ pub fn max_depth_of(o: ArcWalkOptions) -> Int []
 //     println("${arcwalk.max_entries_of(arcwalk.walk_defaults())}")
 // ```
 pub fn max_entries_of(o: ArcWalkOptions) -> Int []
-    todo("archive-nv.arcwalk.max_entries_of")
+    o.max_entries
 
 // Every member of a directory tree, sorted by the byte value of the
 // path.
@@ -171,7 +190,7 @@ pub fn max_entries_of(o: ArcWalkOptions) -> Int []
 //                 println(arcmember.name_of(m))
 // ```
 pub fn walk(root: Str, o: ArcWalkOptions) -> Result<[arcmember.ArcMember], arcerr.ArcFault> [fs]
-    todo("archive-nv.arcwalk.walk")
+    walk_from(root, o, keep_all)
 
 // Every member of a directory tree, with a caller's predicate deciding
 // what is left out.
@@ -198,7 +217,7 @@ pub fn walk(root: Str, o: ArcWalkOptions) -> Result<[arcmember.ArcMember], arcer
 // ```
 pub fn walk_excluding(root: Str, o: ArcWalkOptions,
                       exclude: fn(Str) -> Bool) -> Result<[arcmember.ArcMember], arcerr.ArcFault> [fs]
-    todo("archive-nv.arcwalk.walk_excluding")
+    walk_from(root, o, exclude)
 
 // The sorted order `walk` puts members in, applied to names a caller
 // already has.
@@ -217,7 +236,9 @@ pub fn walk_excluding(root: Str, o: ArcWalkOptions,
 //         println(n)
 // ```
 pub fn sorted(names: [Str]) -> [Str] []
-    todo("archive-nv.arcwalk.sorted")
+    var out = names[:]
+    list.sort(out)
+    out
 
 // The member name a path under a root becomes: relative, forward
 // slashes, no leading `./`.
@@ -232,7 +253,15 @@ pub fn sorted(names: [Str]) -> [Str] []
 //     println(arcwalk.member_name("/srv/project", "/srv/project/src/main.nv"))
 // ```
 pub fn member_name(root: Str, path: Str) -> Str []
-    todo("archive-nv.arcwalk.member_name")
+    let r = trim_separators(str.replace(root, "\\", "/"))
+    var p = str.replace(path, "\\", "/")
+    if p == r
+        return ""
+    if str.starts_with(p, r + "/")
+        p = str.slice(p, str.len(r) + 1, str.len(p))
+    while str.starts_with(p, "./")
+        p = str.slice(p, 2, str.len(p))
+    p
 
 // How many entries a walk would visit, without building the members.
 //
@@ -246,4 +275,101 @@ pub fn member_name(root: Str, path: Str) -> Str []
 //     println("${arcwalk.count_entries("src", arcwalk.walk_defaults())}")
 // ```
 pub fn count_entries(root: Str, o: ArcWalkOptions) -> Int [fs]
-    todo("archive-nv.arcwalk.count_entries")
+    match walk(root, o)
+        Ok(ms) => list.len(ms)
+        Err(_) => 0
+
+fn keep_all(name: Str) -> Bool
+    false
+
+fn trim_separators(path: Str) -> Str
+    var r = path
+    while str.len(r) > 1 and str.ends_with(r, "/")
+        r = str.slice(r, 0, str.len(r) - 1)
+    r
+
+// What the walk has gathered, and what limits are being counted.
+struct Gathered
+    var members: [ArcMember]
+    var bytes: Int
+    var fault: ?ArcFault
+
+// The members under a root, sorted by the byte value of their names.
+fn walk_from(root: Str, o: ArcWalkOptions,
+             exclude: fn(Str) -> Bool) -> Result<[ArcMember], ArcFault> [fs]
+    let top = trim_separators(root)
+    if not fs.is_dir(top)
+        return Err(ArcRootUnusable(root))
+    var g = Gathered { members: [], bytes: 0, fault: None }
+    descend(top, "", o, exclude, 1, var g)
+    match g.fault
+        Some(f) => Err(f)
+        None    => Ok(in_name_order(g.members))
+
+// The members gathered, ordered by the byte value of their names.
+fn in_name_order(members: [ArcMember]) -> [ArcMember]
+    var out = members[:]
+    list.sort_by(out, name_key)
+    out
+
+fn name_key(m: ArcMember) -> Str
+    m.name
+
+// Visit the entries of one directory, in any order; the caller sorts.
+fn descend(dir: Str, prefix: Str, o: ArcWalkOptions, exclude: fn(Str) -> Bool, depth: Int,
+           var g: Gathered) [fs]
+    if g.fault != None
+        return
+    if o.max_depth >= 0 and depth > o.max_depth
+        g.fault = Some(ArcLimitExceeded("max_depth", o.max_depth, depth))
+        return
+    for name in fs.read_dir(dir)
+        if g.fault != None
+            return
+        if not o.include_hidden and str.starts_with(name, ".")
+            continue
+        let rel = join(prefix, name)
+        if exclude(rel)
+            continue
+        visit(dir + "/" + name, rel, o, exclude, depth, var g)
+
+fn join(prefix: Str, name: Str) -> Str
+    if str.len(prefix) == 0
+        return name
+    prefix + "/" + name
+
+// One entry: a link, a directory, a file, or something else.
+fn visit(path: Str, rel: Str, o: ArcWalkOptions, exclude: fn(Str) -> Bool, depth: Int,
+         var g: Gathered) [fs]
+    let linked = fs.is_symlink(path)
+    if linked and not o.follow_symlinks
+        add(var g, o, with_times(arcmember.symlink(rel, fs.read_link(path) ?? ""), path))
+        return
+    if fs.is_dir(path)
+        if o.include_directories
+            add(var g, o, with_times(arcmember.directory(rel), path))
+        descend(path, rel, o, exclude, depth + 1, var g)
+        return
+    if fs.is_file(path)
+        let size = fs.size(path) ?? 0
+        if o.max_file_bytes >= 0 and size > o.max_file_bytes
+            g.fault = Some(ArcLimitExceeded("max_file_bytes", o.max_file_bytes, size))
+            return
+        g.bytes = g.bytes + size
+        if o.max_total_bytes >= 0 and g.bytes > o.max_total_bytes
+            g.fault = Some(ArcLimitExceeded("max_total_bytes", o.max_total_bytes, g.bytes))
+            return
+        add(var g, o, with_times(arcmember.file(rel, size), path))
+        return
+    let other = ArcMember { name: rel, kind: ArcOther, size: 0, packed_size: -1, mode: -1, mtime: -1,
+                            link_target: "", raw_kind: -1 }
+    add(var g, o, other)
+
+// The member with the mode and time the disk holds.
+fn with_times(m: ArcMember, path: Str) -> ArcMember [fs]
+    arcmember.with_mtime(arcmember.with_mode(m, fs.file_mode(path) ?? -1), fs.file_mtime(path) ?? -1)
+
+fn add(var g: Gathered, o: ArcWalkOptions, m: ArcMember)
+    list.push(g.members, m)
+    if o.max_entries >= 0 and list.len(g.members) > o.max_entries
+        g.fault = Some(ArcLimitExceeded("max_entries", o.max_entries, list.len(g.members)))

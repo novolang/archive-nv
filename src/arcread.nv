@@ -39,6 +39,8 @@
 use arcerr
 use arcfmt
 use arcguard
+use arcmember
+use arcpump
 
 // What an extraction did.
 pub struct ArcReport
@@ -70,7 +72,7 @@ pub struct ArcReport
 //         Err(f) => println(f.message())
 // ```
 pub fn extract_file(archive_path: Str, root: Str) -> Result<ArcReport, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcread.extract_file")
+    extract_file_with(archive_path, root, arcguard.defaults())
 
 // Extract a file on disk with a policy the caller names.
 //
@@ -88,7 +90,22 @@ pub fn extract_file(archive_path: Str, root: Str) -> Result<ArcReport, arcerr.Ar
 // ```
 pub fn extract_file_with(archive_path: Str, root: Str,
                          p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcread.extract_file_with")
+    if not usable_root(root)
+        return Err(ArcRootUnusable(root))
+    if not fs.exists(archive_path)
+        return Err(ArcDiskFailed(archive_path))
+    let size = fs.size(archive_path) ?? 0
+    let hint = arcfmt.of_extension(archive_path)
+    var a = applier(root, p, hint)
+    if size == 0
+        extract_end(var a)
+        return conclude(a)
+    match fs.mmap_readonly(archive_path)
+        None    => Err(ArcDiskFailed(archive_path))
+        Some(h) =>
+            extract_view(var a, fs.mmap_bytes(h))
+            fs.munmap(h)
+            conclude(a)
 
 // Extract an archive already in memory.
 //
@@ -106,7 +123,11 @@ pub fn extract_file_with(archive_path: Str, root: Str,
 // ```
 pub fn extract_bytes(src: Bytes, root: Str,
                      p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcread.extract_bytes")
+    if not usable_root(root)
+        return Err(ArcRootUnusable(root))
+    var a = applier(root, p, None)
+    extract_view(var a, src)
+    conclude(a)
 
 // Extract an archive arriving from a caller's stream.
 //
@@ -142,7 +163,23 @@ pub fn extract_bytes(src: Bytes, root: Str,
 // ```
 pub fn extract_from<S: Read[e]>(src: S, root: Str,
                                 p: arcguard.ArcPolicy) -> Result<ArcReport, arcerr.ArcFault> [e, fs]
-    todo("archive-nv.arcread.extract_from")
+    if not usable_root(root)
+        return Err(ArcRootUnusable(root))
+    var a = applier(root, p, None)
+    var reading = true
+    while reading
+        match src.read(65536)
+            Ok(chunk) =>
+                if bytes.len(chunk) == 0
+                    reading = false
+                else
+                    extract_chunk(var a, chunk)
+                    if a.fault != None or a.stopped_early or arcpump.failure(a.pump) != None
+                        reading = false
+            Err(_)    =>
+                return Err(ArcDiskFailed("the source stream"))
+    extract_end(var a)
+    conclude(a)
 
 // Extract ONE named member's bytes, without writing anything.
 //
@@ -165,7 +202,18 @@ pub fn extract_from<S: Read[e]>(src: S, root: Str,
 //         Ok(Some(data)) => println("${bytes.len(data)}")
 // ```
 pub fn read_member(archive_path: Str, member: Str) -> Result<?Bytes, arcerr.ArcFault> [fs]
-    todo("archive-nv.arcread.read_member")
+    if not fs.exists(archive_path)
+        return Err(ArcDiskFailed(archive_path))
+    let size = fs.size(archive_path) ?? 0
+    let hint = arcfmt.of_extension(archive_path)
+    if size == 0
+        return find_member(bytes.zeros(0), hint, member)
+    match fs.mmap_readonly(archive_path)
+        None    => Err(ArcDiskFailed(archive_path))
+        Some(h) =>
+            let found = find_member(fs.mmap_bytes(h), hint, member)
+            fs.munmap(h)
+            found
 
 // Extract one named member from an archive in memory.
 //
@@ -183,7 +231,7 @@ pub fn read_member(archive_path: Str, member: Str) -> Result<?Bytes, arcerr.ArcF
 //         Ok(Some(data)) => println("${bytes.len(data)}")
 // ```
 pub fn read_member_bytes(src: Bytes, member: Str) -> Result<?Bytes, arcerr.ArcFault> []
-    todo("archive-nv.arcread.read_member_bytes")
+    find_member(src, None, member)
 
 // How many members were written.
 //
@@ -196,7 +244,7 @@ pub fn read_member_bytes(src: Bytes, member: Str) -> Result<?Bytes, arcerr.ArcFa
 //         Err(_) => println("could not extract it")
 // ```
 pub fn written_count(r: ArcReport) -> Int []
-    todo("archive-nv.arcread.written_count")
+    list.len(r.written)
 
 // The paths written, in the order written.
 //
@@ -211,7 +259,7 @@ pub fn written_count(r: ArcReport) -> Int []
 //                 println(p)
 // ```
 pub fn written(r: ArcReport) -> [Str] []
-    todo("archive-nv.arcread.written")
+    r.written[:]
 
 // How many members were not written.
 //
@@ -224,7 +272,7 @@ pub fn written(r: ArcReport) -> [Str] []
 //         Err(_) => println("could not extract it")
 // ```
 pub fn skipped_count(r: ArcReport) -> Int []
-    todo("archive-nv.arcread.skipped_count")
+    list.len(r.skipped)
 
 // Every member not written, with the verdict that says why.
 //
@@ -240,7 +288,7 @@ pub fn skipped_count(r: ArcReport) -> Int []
 //                 println(arcguard.verdict_reason(v))
 // ```
 pub fn skipped(r: ArcReport) -> [arcguard.ArcVerdict] []
-    todo("archive-nv.arcread.skipped")
+    r.skipped[:]
 
 // How many bytes of member data reached the disk.
 //
@@ -253,7 +301,7 @@ pub fn skipped(r: ArcReport) -> [arcguard.ArcVerdict] []
 //         Err(_) => println("could not extract it")
 // ```
 pub fn bytes_written(r: ArcReport) -> Int []
-    todo("archive-nv.arcread.bytes_written")
+    r.bytes_written
 
 // True when the extraction stopped before the end of the archive.
 //
@@ -271,7 +319,7 @@ pub fn bytes_written(r: ArcReport) -> Int []
 //         Err(_) => println("could not extract it")
 // ```
 pub fn stopped_early(r: ArcReport) -> Bool []
-    todo("archive-nv.arcread.stopped_early")
+    r.stopped_early
 
 // A one-line summary of a report, for a log: how many written, how many
 // skipped, how many bytes.
@@ -288,4 +336,291 @@ pub fn stopped_early(r: ArcReport) -> Bool []
 //         Err(_) => println("could not extract it")
 // ```
 pub fn render_report(r: ArcReport) -> Str []
-    todo("archive-nv.arcread.render_report")
+    var line = "${list.len(r.written)} written, ${list.len(r.skipped)} skipped, ${r.bytes_written} bytes"
+    if r.stopped_early
+        line = line + ", stopped early"
+    line
+
+// How much of an archive goes through the pump in one call.
+const CHUNK = 262144
+
+// Whether the extraction root exists and is a directory.
+fn usable_root(root: Str) -> Bool [fs]
+    fs.is_dir(root)
+
+// The disk side of an extraction: the guard, the pump and what has been
+// done so far.  Its fields are writable so that the steps below advance
+// them in place.
+struct Applier
+    var pump: ArcPump
+    var guard: ArcGuard
+    root: Str
+    var written: [Str]
+    var skipped: [ArcVerdict]
+    var bytes_written: Int
+    var current: ?ArcMember
+    var dest: Str
+    var swallow: Bool
+    var fixups: [Fixup]
+    var fault: ?ArcFault
+    var stopped_early: Bool
+
+// A directory's mode and time, applied once the extraction is over so
+// that the files written into it do not disturb them.
+struct Fixup
+    path: Str
+    mode: Int
+    mtime: Int
+
+fn applier(root: Str, p: ArcPolicy, hint: ?ArcFormat) -> Applier
+    Applier { pump: arcpump.pump(hint), guard: arcguard.guard(root, p), root: arcguard.root_of(arcguard.guard(root, p)),
+              written: [], skipped: [], bytes_written: 0, current: None, dest: "", swallow: false,
+              fixups: [], fault: None, stopped_early: false }
+
+// Run a whole archive held in memory through the extraction, a chunk at a
+// time.
+fn extract_view(var a: Applier, src: Bytes) [fs]
+    let n = bytes.len(src)
+    var at = 0
+    while at < n and a.fault == None and not a.stopped_early and arcpump.failure(a.pump) == None
+        var stop = at + CHUNK
+        if stop > n
+            stop = n
+        extract_chunk(var a, bytes.slice(src, at, stop))
+        at = stop
+    extract_end(var a)
+
+fn extract_chunk(var a: Applier, chunk: Bytes) [fs]
+    let (next, events) = arcpump.push(a.pump, chunk)
+    a.pump = next
+    apply(var a, events)
+    note_failure(var a)
+
+fn extract_end(var a: Applier) [fs]
+    if a.fault != None
+        return
+    let (next, events) = arcpump.end(a.pump)
+    a.pump = next
+    apply(var a, events)
+    note_failure(var a)
+    if a.fault == None
+        restore_directories(var a)
+
+// The pump's failure becomes the extraction's, except that a lenient
+// policy carries on past a member it has already skipped and stops there.
+fn note_failure(var a: Applier)
+    if a.fault != None
+        return
+    match arcpump.failure(a.pump)
+        None    => 0
+        Some(f) =>
+            match f
+                ArcUnwritableKind(_, _) =>
+                    if arcguard.refuses(arcguard.policy_of(a.guard))
+                        a.fault = Some(f)
+                    else
+                        a.stopped_early = true
+                _                       =>
+                    a.fault = Some(f)
+
+fn conclude(a: Applier) -> Result<ArcReport, ArcFault>
+    match a.fault
+        Some(f) => Err(f)
+        None    =>
+            let format = arcpump.format_of(a.pump) ?? ArcFormat { container: ArcTar, codec: ArcStore }
+            Ok(ArcReport { written: a.written[:], skipped: a.skipped[:], bytes_written: a.bytes_written,
+                           format: format, stopped_early: a.stopped_early })
+
+// Act on the events, each member judged by the guard before it is written.
+fn apply(var a: Applier, events: [ArcEvent]) [fs]
+    for ev in events
+        if a.fault != None or a.stopped_early
+            return
+        match ev
+            ArcMemberStart(m) => start_member(var a, m)
+            ArcMemberData(c)  => write_data(var a, c)
+            ArcMemberEnd      => end_member(var a)
+
+fn start_member(var a: Applier, m: ArcMember) [fs]
+    let (next, verdict) = arcguard.judge(a.guard, m)
+    a.guard = next
+    a.current = Some(m)
+    a.dest = ""
+    a.swallow = false
+    match verdict
+        ArcWrite(path)         => place(var a, m, path)
+        ArcSkip(_, _)          =>
+            list.push(a.skipped, verdict)
+            a.swallow = true
+        ArcRefuse(why, member) =>
+            if arcmember.is_writable(m)
+                a.fault = Some(ArcMemberRefused(member, why))
+            else
+                a.fault = Some(ArcUnwritableKind(member, "device, FIFO or socket"))
+
+// A member the disk would not accept: refuse or skip, as the policy says.
+fn bad_member(var a: Applier, m: ArcMember, why: Str)
+    if arcguard.refuses(arcguard.policy_of(a.guard))
+        a.fault = Some(ArcMemberRefused(m.name, why))
+        return
+    list.push(a.skipped, ArcSkip(why, m.name))
+    a.swallow = true
+
+// Make the member at the path the guard named.
+fn place(var a: Applier, m: ArcMember, path: Str) [fs]
+    let why = disk_problem(a, m, path)
+    if str.len(why) > 0
+        bad_member(var a, m, why)
+        return
+    if m.kind != ArcDirectory and not make_parents(var a, path)
+        return
+    if m.kind == ArcDirectory
+        if not fs.mkdir_all(path)
+            a.fault = Some(ArcDiskFailed(path))
+            return
+        remember_directory(var a, m, path)
+    else if m.kind == ArcFile
+        if not fs.write(path, "")
+            a.fault = Some(ArcDiskFailed(path))
+            return
+        a.dest = path
+    else if m.kind == ArcSymlink
+        if not fs.symlink(m.link_target, path)
+            a.fault = Some(ArcDiskFailed(path))
+            return
+    else if not fs.copy(arcguard.destination(a.root, m.link_target), path)
+        a.fault = Some(ArcDiskFailed(path))
+        return
+    list.push(a.written, path)
+
+// What the disk holds that stops the member, or nothing.  A link standing
+// in the way of a parent is the escape the guard cannot see; a file
+// already there is the policy's to allow.
+fn disk_problem(a: Applier, m: ArcMember, path: Str) -> Str [fs]
+    let below = str.slice(path, str.len(a.root) + 1, str.len(path))
+    var walked = a.root
+    let parts = str.split(below, "/")
+    for i in 0..list.len(parts) - 1
+        walked = walked + "/" + parts[i]
+        if fs.is_symlink(walked)
+            return "a parent of the member is a link on the disk: ${walked}"
+    let present = fs.is_symlink(path) or fs.exists(path)
+    if not present
+        return ""
+    if m.kind == ArcDirectory and fs.is_dir(path) and not fs.is_symlink(path)
+        return ""
+    if not arcguard.overwrites(arcguard.policy_of(a.guard))
+        return "the path exists and the policy does not overwrite"
+    if fs.is_dir(path) and not fs.is_symlink(path)
+        return "the path is a directory"
+    if not fs.delete(path)
+        return "the existing file could not be removed"
+    ""
+
+// Create the directories above a path.
+fn make_parents(var a: Applier, path: Str) -> Bool [fs]
+    let parent = parent_of(path)
+    if fs.is_dir(parent) or fs.mkdir_all(parent)
+        return true
+    a.fault = Some(ArcDiskFailed(parent))
+    false
+
+fn parent_of(path: Str) -> Str
+    var i = str.len(path) - 1
+    while i > 0 and (str.byte_at(path, i) ?? 0) != '/'
+        i = i - 1
+    if i == 0
+        // cov: skip — only a root of "/" gives a path whose parent is the top directory
+        return "/"
+    str.slice(path, 0, i)
+
+fn write_data(var a: Applier, chunk: Bytes) [fs]
+    if a.swallow or str.len(a.dest) == 0
+        return
+    if fs.append(a.dest, bytes.to_str(chunk))
+        a.bytes_written = a.bytes_written + bytes.len(chunk)
+    else
+        // cov: skip — the append fails only when the disk fills while the extraction runs
+        a.fault = Some(ArcDiskFailed(a.dest))
+
+// A file is complete: its mode and time, when the policy restores them.
+fn end_member(var a: Applier) [fs]
+    let m = a.current ?? arcmember.file("", 0)
+    if str.len(a.dest) > 0 and not a.swallow
+        restore(a.guard, a.dest, m.mode, m.mtime)
+    a.current = None
+    a.dest = ""
+    a.swallow = false
+
+fn restore(g: ArcGuard, path: Str, mode: Int, mtime: Int) [fs]
+    let p = arcguard.policy_of(g)
+    if arcguard.restores_modes(p) and mode >= 0
+        let _ = fs.set_file_mode(path, mode)
+    if arcguard.restores_times(p) and mtime >= 0
+        let _ = fs.set_file_mtime(path, mtime)
+
+fn remember_directory(var a: Applier, m: ArcMember, path: Str)
+    let p = arcguard.policy_of(a.guard)
+    if arcguard.restores_modes(p) and m.mode >= 0 or arcguard.restores_times(p) and m.mtime >= 0
+        list.push(a.fixups, Fixup { path: path, mode: m.mode, mtime: m.mtime })
+
+// Directory modes and times, last created first.
+fn restore_directories(var a: Applier) [fs]
+    var i = list.len(a.fixups) - 1
+    while i >= 0
+        let f = a.fixups[i]
+        restore(a.guard, f.path, f.mode, f.mtime)
+        i = i - 1
+
+// Find one member's bytes in an archive held whole.
+fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcFault>
+    let head = bytes.slice(src, 0, min_int(bytes.len(src), arcfmt.magic_length()))
+    match arcfmt.sniff(head)
+        Some(f) =>
+            if f.container == ArcZip
+                return arcpump.zip_member_bytes(src, member)
+        None    => 0
+    let want = arcguard.normalise(member)
+    var p = arcpump.pump(hint)
+    var capturing = false
+    var parts: [Bytes] = []
+    let n = bytes.len(src)
+    var at = 0
+    while at < n and arcpump.failure(p) == None
+        var stop = at + CHUNK
+        if stop > n
+            stop = n
+        let (next, evs) = arcpump.push(p, bytes.slice(src, at, stop))
+        p = next
+        for ev in evs
+            match ev
+                ArcMemberStart(m) =>
+                    capturing = arcmember.kind_of(m) == ArcFile and arcguard.normalise(m.name) == want
+                    parts = []
+                ArcMemberData(c)  =>
+                    if capturing
+                        list.push(parts, bytes.clone(c))
+                ArcMemberEnd      =>
+                    if capturing
+                        return Ok(Some(bytes.concat(parts)))
+        at = stop
+    let (done, evs) = arcpump.end(p)
+    for ev in evs
+        match ev
+            ArcMemberStart(m) =>
+                capturing = arcmember.kind_of(m) == ArcFile and arcguard.normalise(m.name) == want
+                parts = []
+            ArcMemberData(c)  =>
+                if capturing
+                    list.push(parts, bytes.clone(c))
+            ArcMemberEnd      =>
+                if capturing
+                    return Ok(Some(bytes.concat(parts)))
+    match arcpump.failure(done)
+        Some(f) => Err(f)
+        None    => Ok(None)
+
+fn min_int(a: Int, b: Int) -> Int
+    if a < b
+        return a
+    b

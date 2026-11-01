@@ -270,6 +270,7 @@ fn test_a_report_says_what_it_did_rather_than_that_it_worked() [io, fs]
 @test
 fn test_extraction_writes_only_where_the_guard_said() [io, fs]
     let root = scratch_root()
+    let _ = fs.mkdir_all(root)
 
     test.case("an archive that is not an archive extracts nothing")
     match arcread.extract_bytes(bytes.zeros(0), root, arcguard.defaults())

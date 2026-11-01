@@ -30,6 +30,7 @@ use arcerr
 use arcfmt
 use arcguard
 use arcmember
+use arcpump
 
 // What an archive contains.
 pub struct ArcListing
@@ -60,7 +61,20 @@ pub struct ArcListing
 //         Ok(l)  => println("${arclist.count(l)}")
 // ```
 pub fn list_file(path: Str) -> Result<ArcListing, arcerr.ArcFault> [fs]
-    todo("archive-nv.arclist.list_file")
+    if not fs.exists(path)
+        return Err(ArcDiskFailed(path))
+    let size = fs.size(path) ?? 0
+    let hint = arcfmt.of_extension(path)
+    if size == 0
+        let (p, found) = drive(arcpump.pump(hint), bytes.zeros(0))
+        return listing_of(p, found, 0)
+    match fs.mmap_readonly(path)
+        None    => Err(ArcDiskFailed(path))
+        Some(h) =>
+            let (p, found) = drive(arcpump.pump(hint), fs.mmap_bytes(h))
+            let result = listing_of(p, found, size)
+            fs.munmap(h)
+            result
 
 // List an archive already in memory.
 //
@@ -77,7 +91,8 @@ pub fn list_file(path: Str) -> Result<ArcListing, arcerr.ArcFault> [fs]
 //         Ok(l)  => println("${arclist.count(l)}")
 // ```
 pub fn list_bytes(src: Bytes) -> Result<ArcListing, arcerr.ArcFault> []
-    todo("archive-nv.arclist.list_bytes")
+    let (p, found) = drive(arcpump.pump(None), src)
+    listing_of(p, found, bytes.len(src))
 
 // List an archive arriving from a caller's stream.
 //
@@ -108,7 +123,25 @@ pub fn list_bytes(src: Bytes) -> Result<ArcListing, arcerr.ArcFault> []
 //         Err(f) => println(f.message())
 // ```
 pub fn list_from<S: Read[e]>(src: S) -> Result<ArcListing, arcerr.ArcFault> [e]
-    todo("archive-nv.arclist.list_from")
+    var p = arcpump.pump(None)
+    var found: [ArcMember] = []
+    var reading = true
+    while reading
+        match src.read(65536)
+            Ok(chunk) =>
+                if bytes.len(chunk) == 0
+                    reading = false
+                else
+                    let (next, evs) = arcpump.push(p, chunk)
+                    p = next
+                    collect(var found, evs)
+                    if arcpump.failure(p) != None
+                        reading = false
+            Err(_)    =>
+                return Err(ArcDiskFailed("the source stream"))
+    let (done, evs) = arcpump.end(p)
+    collect(var found, evs)
+    listing_of(done, found, arcpump.consumed(done))
 
 // How many members a listing holds.
 //
@@ -121,7 +154,7 @@ pub fn list_from<S: Read[e]>(src: S) -> Result<ArcListing, arcerr.ArcFault> [e]
 //         Err(_) => println("could not list it")
 // ```
 pub fn count(l: ArcListing) -> Int []
-    todo("archive-nv.arclist.count")
+    list.len(l.members)
 
 // The members, in the container's own order.
 //
@@ -137,7 +170,7 @@ pub fn count(l: ArcListing) -> Int []
 //                 println(arcmember.name_of(m))
 // ```
 pub fn members(l: ArcListing) -> [arcmember.ArcMember] []
-    todo("archive-nv.arclist.members")
+    l.members[:]
 
 // What the archive is.
 //
@@ -151,7 +184,7 @@ pub fn members(l: ArcListing) -> [arcmember.ArcMember] []
 //         Err(_) => println("could not list it")
 // ```
 pub fn format_of(l: ArcListing) -> arcfmt.ArcFormat []
-    todo("archive-nv.arclist.format_of")
+    l.format
 
 // The uncompressed sizes summed, or `-1` when any member's size is
 // unknown.
@@ -169,7 +202,7 @@ pub fn format_of(l: ArcListing) -> arcfmt.ArcFormat []
 //         Err(_) => println("could not list it")
 // ```
 pub fn total_size(l: ArcListing) -> Int []
-    todo("archive-nv.arclist.total_size")
+    sum_sizes(l.members)
 
 // How many bytes the archive itself occupies.
 //
@@ -186,7 +219,7 @@ pub fn total_size(l: ArcListing) -> Int []
 //         Err(_) => println("could not list it")
 // ```
 pub fn archive_size(l: ArcListing) -> Int []
-    todo("archive-nv.arclist.archive_size")
+    l.archive_size
 
 // A member by name, or `None`.
 //
@@ -203,7 +236,11 @@ pub fn archive_size(l: ArcListing) -> Int []
 //                 None    => println("not in there")
 // ```
 pub fn member_named(l: ArcListing, name: Str) -> ?arcmember.ArcMember []
-    todo("archive-nv.arclist.member_named")
+    let want = arcguard.normalise(name)
+    for m in l.members
+        if arcguard.normalise(m.name) == want
+            return Some(m)
+    None
 
 // Every member paired with the verdict a policy would give it.
 //
@@ -229,7 +266,13 @@ pub fn member_named(l: ArcListing, name: Str) -> ?arcmember.ArcMember []
 // ```
 pub fn judged(l: ArcListing, root: Str,
               p: arcguard.ArcPolicy) -> [(arcmember.ArcMember, arcguard.ArcVerdict)] []
-    todo("archive-nv.arclist.judged")
+    var g = arcguard.guard(root, p)
+    var out: [(ArcMember, ArcVerdict)] = []
+    for m in l.members
+        let (next, v) = arcguard.judge(g, m)
+        g = next
+        list.push(out, (m, v))
+    out
 
 // Every member a policy would NOT write, with the reason.
 //
@@ -248,7 +291,11 @@ pub fn judged(l: ArcListing, root: Str,
 //                 println(arcguard.verdict_reason(v))
 // ```
 pub fn rejected(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> [arcguard.ArcVerdict] []
-    todo("archive-nv.arclist.rejected")
+    var out: [ArcVerdict] = []
+    for (m, v) in judged(l, root, p)
+        if arcguard.verdict_name(v) != "write"
+            list.push(out, v)
+    out
 
 // True when a policy would accept every member.
 //
@@ -267,7 +314,7 @@ pub fn rejected(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> [arcguard.Ar
 //             println("${ok}")
 // ```
 pub fn is_acceptable(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> Bool []
-    todo("archive-nv.arclist.is_acceptable")
+    list.len(rejected(l, root, p)) == 0
 
 // How many reads of the archive a listing of this format costs: 2 for a
 // zip, and the whole stream for a tar.
@@ -286,4 +333,54 @@ pub fn is_acceptable(l: ArcListing, root: Str, p: arcguard.ArcPolicy) -> Bool []
 //         Err(_) => println("no such format")
 // ```
 pub fn estimated_reads(f: arcfmt.ArcFormat) -> Int []
-    todo("archive-nv.arclist.estimated_reads")
+    match f.container
+        ArcZip => 2
+        ArcTar => -1
+
+// How much of an archive goes through the pump in one call.
+const CHUNK = 262144
+
+// The members the events started, in order.
+fn collect(var found: [ArcMember], events: [ArcEvent])
+    for ev in events
+        match ev
+            ArcMemberStart(m) => list.push(found, m)
+            _                 => 0
+
+// Push a whole archive through a pump in chunks, to its end, and answer
+// the pump and the members it started.
+fn drive(start: ArcPump, src: Bytes) -> (ArcPump, [ArcMember])
+    var p = start
+    var found: [ArcMember] = []
+    let n = bytes.len(src)
+    var at = 0
+    while at < n and arcpump.failure(p) == None
+        var stop = at + CHUNK
+        if stop > n
+            stop = n
+        let (next, evs) = arcpump.push(p, bytes.slice(src, at, stop))
+        p = next
+        collect(var found, evs)
+        at = stop
+    let (done, evs) = arcpump.end(p)
+    collect(var found, evs)
+    (done, found)
+
+// The listing a finished pump and its members make, or the fault that
+// stopped it.
+fn listing_of(p: ArcPump, found: [ArcMember], size: Int) -> Result<ArcListing, ArcFault>
+    match arcpump.failure(p)
+        Some(f) => Err(f)
+        None    =>
+            let format = arcpump.format_of(p) ?? ArcFormat { container: ArcTar, codec: ArcStore }
+            Ok(ArcListing { format: format, members: found[:], total_size: sum_sizes(found),
+                            archive_size: size })
+
+// The sizes added up, or -1 when any is unknown.
+fn sum_sizes(found: [ArcMember]) -> Int
+    var total = 0
+    for m in found
+        if m.size < 0
+            return -1
+        total = total + m.size
+    total
