@@ -1,7 +1,8 @@
 // arcwrite.nv — creating an archive, from a directory or from members
 // a caller assembled.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// Archive creation: the options, and packing a directory tree or
+// caller-assembled members into a tar or zip.
 //
 // THE ARCHIVE IS REPRODUCIBLE BY DEFAULT, and that is three decisions
 // together rather than one:

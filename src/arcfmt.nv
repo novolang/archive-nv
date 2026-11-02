@@ -1,7 +1,8 @@
 // arcfmt.nv — which container, which codec, and whether this build can
 // provide it.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// Format names, the container and codec tables, and the check that a
+// pair is a real format (`format`) or an `ArcNoSuchFormat`.
 //
 // A FORMAT IS TWO INDEPENDENT FACTS, and conflating them is what makes
 // archive libraries confusing.  The CONTAINER says how members are laid

@@ -1,6 +1,7 @@
 // arcwalk.nv — what goes into an archive, and in what order.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// The sorted directory walk: what goes into an archive, in byte order
+// of the path, within the depth and size limits.
 //
 // THE ORDER IS SORTED, AND THAT IS A DECISION.  A directory listing
 // comes back in whatever order the filesystem feels like — inode order

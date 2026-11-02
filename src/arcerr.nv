@@ -1,6 +1,7 @@
 // arcerr.nv — every way an archive operation can stop, as one enum.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// The `ArcFault` enum, its messages, and the three classifiers that
+// split archive, disk and policy faults.
 //
 // THREE KINDS, AND THE DISTINCTION IS OPERATIONAL.  A fault here is
 // either the ARCHIVE's (it is corrupt, it uses a codec this build has

@@ -1,6 +1,7 @@
 // arcmember.nv — one description both containers map onto.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// The `ArcMember` type, its constructors and builders, and the
+// mappings to and from tar and zip entries.
 //
 // WHY A NEUTRAL TYPE AT ALL.  tar-nv has `TarEntry` and `TarEntryKind`;
 // zip-nv has `ZipEntry` and a `ZipMethod`.  They describe the same

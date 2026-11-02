@@ -1,6 +1,7 @@
 // arcread.nv — extraction: the guard decides, this module writes.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// Extraction to disk through the guard, single-member reads, and the
+// report of what an extraction wrote and skipped.
 //
 // THE LOOP IS THE WHOLE MODULE, and it is four lines:
 //

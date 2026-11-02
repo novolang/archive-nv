@@ -2,7 +2,8 @@
 // decided before a byte is written, by a function that performs
 // nothing.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// The policy builders and `judge`, which turns a member into a write,
+// a skip or a refusal without touching the disk.
 //
 // WHAT AN EXTRACTOR IS FOR.  Reading tar and zip is arithmetic that
 // tar-nv and zip-nv already do.  What archive-nv adds is the disk — and

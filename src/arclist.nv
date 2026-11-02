@@ -1,6 +1,7 @@
 // arclist.nv — what is in there, without unpacking it.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// Listing an archive's members from a file, bytes or a stream,
+// without writing anything.
 //
 // LISTING IS A DIFFERENT OPERATION FROM EXTRACTING, and separating them
 // is most of what makes an archive tool usable.  A person asked to
