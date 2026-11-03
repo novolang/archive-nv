@@ -69,6 +69,8 @@ and lz4-nv `^0.1.0`.
 - The README no longer says that `std.fs` has no `chmod`, `stat`, `symlink` or
   `readlink`; it has all of them.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.2 — 2026-09-12
 
 ### Changed — The README is rewritten in plain technical-writer prose; no signature changed.
