@@ -5,6 +5,13 @@ All notable changes to archive-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- arcguard, arcmember, arcpump and arcread call `math.max`, `math.min` and `ascii.is_alpha` where each held a private `max_int` (three copies), `min_int` or `is_letter`.  No signature and no answer changes.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.0 — 2026-11-01
 
 Every body is written. The signatures are the ones of 0.0.2, with the

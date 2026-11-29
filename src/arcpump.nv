@@ -469,27 +469,22 @@ fn zip_fault(member: Str, e: ZipError) -> ArcFault
         UnsupportedMethod(n, _)     => ArcUnwritableKind(n, "zip entry stored with a method this build cannot decode")
         EncryptedEntry(n)           => ArcUnwritableKind(n, "encrypted zip entry")
         DirectoryOutOfRange(off, _) => ArcTruncated(member)
-        _                           => ArcCorrupt(member, max_int(ziperror.offset_of(e), 0))
+        _                           => ArcCorrupt(member, math.max(ziperror.offset_of(e), 0))
 
 // A flate-nv failure as the archive's fault.
 fn flate_fault(member: Str, cause: FlateError) -> ArcFault
     if flateerror.is_corrupt(cause)
-        return ArcCorrupt(member, max_int(flateerror.offset_of(cause), 0))
+        return ArcCorrupt(member, math.max(flateerror.offset_of(cause), 0))
     ArcTruncated(member)
 
 // A zstd-nv failure as the archive's fault.
 fn zst_fault(member: Str, cause: ZstFault) -> ArcFault
     if zstderror.is_incomplete(cause.kind)
         return ArcTruncated(member)
-    ArcCorrupt(member, max_int(cause.at.offset, 0))
+    ArcCorrupt(member, math.max(cause.at.offset, 0))
 
 // An lz4-nv failure as the archive's fault.
 fn lz4_fault(member: Str, cause: Lz4Fault) -> ArcFault
     if lz4error.is_incomplete(cause)
         return ArcTruncated(member)
-    ArcCorrupt(member, max_int(lz4error.offset_of(cause), 0))
-
-fn max_int(a: Int, b: Int) -> Int
-    if a > b
-        return a
-    b
+    ArcCorrupt(member, math.max(lz4error.offset_of(cause), 0))

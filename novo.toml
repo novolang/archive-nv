@@ -1,6 +1,6 @@
 [package]
 name        = "archive-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file."
 license     = "Apache-2.0"
 
@@ -30,7 +30,7 @@ category    = "compression"
 tags        = ["archive", "tar", "zip", "extract", "zip-slip", "tarfile", "shutil", "gzip"]
 repository  = "https://github.com/novolang/archive-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

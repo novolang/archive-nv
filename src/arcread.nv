@@ -575,7 +575,7 @@ fn restore_directories(var a: Applier) [fs]
 
 // Find one member's bytes in an archive held whole.
 fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcFault>
-    let head = bytes.slice(src, 0, min_int(bytes.len(src), arcfmt.magic_length()))
+    let head = bytes.slice(src, 0, math.min(bytes.len(src), arcfmt.magic_length()))
     match arcfmt.sniff(head)
         Some(f) =>
             if f.container == ArcZip
@@ -620,8 +620,3 @@ fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcF
     match arcpump.failure(done)
         Some(f) => Err(f)
         None    => Ok(None)
-
-fn min_int(a: Int, b: Int) -> Int
-    if a < b
-        return a
-    b

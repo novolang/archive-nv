@@ -532,7 +532,7 @@ pub fn judge(g: ArcGuard, m: arcmember.ArcMember) -> (ArcGuard, ArcVerdict) []
         created = with_dirs(created, name, true)
     else if m.kind == ArcFile
         created = with_dirs(created, name, false)
-        total = total + max_int(m.size, 0)
+        total = total + math.max(m.size, 0)
     else
         links = with_link(links, name)
     (ArcGuard { root: g1.root, policy: g1.policy, created: created, links: links, seen: g1.seen,
@@ -698,11 +698,6 @@ pub fn seen(g: ArcGuard) -> Int []
 pub fn accepted_bytes(g: ArcGuard) -> Int []
     g.total_bytes
 
-fn max_int(a: Int, b: Int) -> Int
-    if a > b
-        return a
-    b
-
 // The root without trailing separators and with forward slashes.
 fn trim_root(root: Str) -> Str
     var r = str.replace(root, "\\", "/")
@@ -718,7 +713,7 @@ fn name_problem(member: Str) -> Str
     let swapped = str.replace(member, "\\", "/")
     if str.starts_with(swapped, "/")
         return "the name is absolute"
-    if str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and is_letter(str.byte_at(swapped, 0) ?? 0)
+    if str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and ascii.is_alpha(str.byte_at(swapped, 0) ?? 0)
         return "the name starts with a drive letter"
     for part in str.split(swapped, "/")
         if part == ".."
@@ -726,9 +721,6 @@ fn name_problem(member: Str) -> Str
     if str.len(normalise(member)) == 0
         return "the name is empty"
     ""
-
-fn is_letter(b: Int) -> Bool
-    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z'
 
 // The sentence that stops a member, or nothing when the member may be
 // written.  Every rule is here and nowhere else.
@@ -767,7 +759,7 @@ fn refusal(g: ArcGuard, m: ArcMember) -> Str
         return "the archive holds more than ${p.max_members} members"
     if p.max_member_bytes >= 0 and m.size > p.max_member_bytes
         return "the member is ${m.size} bytes and the limit is ${p.max_member_bytes}"
-    if p.max_total_bytes >= 0 and m.kind == ArcFile and g.total_bytes + max_int(m.size, 0) > p.max_total_bytes
+    if p.max_total_bytes >= 0 and m.kind == ArcFile and g.total_bytes + math.max(m.size, 0) > p.max_total_bytes
         return "the members add up to more than ${p.max_total_bytes} bytes"
     ""
 
@@ -780,7 +772,7 @@ fn link_problem(name: Str, target: Str) -> Str
         return "the link has no target"
     if str.contains(swapped, "\0")
         return "the link target contains a NUL"
-    if str.starts_with(swapped, "/") or str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and is_letter(str.byte_at(swapped, 0) ?? 0)
+    if str.starts_with(swapped, "/") or str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and ascii.is_alpha(str.byte_at(swapped, 0) ?? 0)
         return "the link target is absolute"
     var depth = depth_of(name) - 1
     for part in str.split(swapped, "/")
