@@ -1,6 +1,6 @@
 [package]
 name        = "archive-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file."
 license     = "Apache-2.0"
 
@@ -52,7 +52,7 @@ zip-nv   = "^0.1.0"
 # that cannot open a `.tar.zst` somebody sends it is a program that
 # fails at the worst moment.
 flate-nv = "^0.1.1"
-zstd-nv  = "^0.1.0"
+zstd-nv  = "^0.1.2"
 lz4-nv   = "^0.1.0"
 
 # NOT brotli-nv: it is still an interface release on the registry.
