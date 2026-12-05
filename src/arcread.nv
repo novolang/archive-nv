@@ -342,6 +342,12 @@ pub fn render_report(r: ArcReport) -> Str []
         line = line + ", stopped early"
     line
 
+// The mode bits an extraction restores: read, write and execute for the
+// owner, the group and others.  Set-user-ID, set-group-ID and the
+// sticky bit are never set, since the extraction does not restore the
+// owner they were meant for.
+const PERMISSION_BITS = 0o777
+
 // How much of an archive goes through the pump in one call.
 const CHUNK = 262144
 
@@ -374,7 +380,7 @@ struct Fixup
     mtime: Int
 
 fn applier(root: Str, p: ArcPolicy, hint: ?ArcFormat) -> Applier
-    Applier { pump: arcpump.pump(hint), guard: arcguard.guard(root, p), root: arcguard.root_of(arcguard.guard(root, p)),
+    Applier { pump: arcpump.pump_with(hint, p), guard: arcguard.guard(root, p), root: arcguard.root_of(arcguard.guard(root, p)),
               written: [], skipped: [], bytes_written: 0, current: None, dest: "", swallow: false,
               fixups: [], fault: None, stopped_early: false }
 
@@ -397,13 +403,17 @@ fn extract_chunk(var a: Applier, chunk: Bytes) [fs]
     apply(var a, events)
     note_failure(var a)
 
+// The end of the archive.  A zip's members are taken one at a time, so
+// each is written before the next is decoded.
 fn extract_end(var a: Applier) [fs]
-    if a.fault != None
-        return
-    let (next, events) = arcpump.end(a.pump)
-    a.pump = next
-    apply(var a, events)
-    note_failure(var a)
+    var going = a.fault == None
+    while going
+        let (next, events) = arcpump.end_step(a.pump)
+        a.pump = next
+        apply(var a, events)
+        note_failure(var a)
+        going = a.fault == None and not a.stopped_early and arcpump.failure(a.pump) == None
+                and not arcpump.is_done(a.pump)
     if a.fault == None
         restore_directories(var a)
 
@@ -443,13 +453,14 @@ fn apply(var a: Applier, events: [ArcEvent]) [fs]
             ArcMemberEnd      => end_member(var a)
 
 fn start_member(var a: Applier, m: ArcMember) [fs]
+    let resolved = arcguard.link_destination(a.guard, m) ?? ""
     let (next, verdict) = arcguard.judge(a.guard, m)
     a.guard = next
     a.current = Some(m)
     a.dest = ""
     a.swallow = false
     match verdict
-        ArcWrite(path)         => place(var a, m, path)
+        ArcWrite(path)         => place(var a, m, path, resolved)
         ArcSkip(_, _)          =>
             list.push(a.skipped, verdict)
             a.swallow = true
@@ -467,9 +478,13 @@ fn bad_member(var a: Applier, m: ArcMember, why: Str)
     list.push(a.skipped, ArcSkip(why, m.name))
     a.swallow = true
 
-// Make the member at the path the guard named.
-fn place(var a: Applier, m: ArcMember, path: Str) [fs]
-    let why = disk_problem(a, m, path)
+// Make the member at the path the guard named.  A link's `resolved` is
+// where the guard resolved it, relative to the root: what a symbolic
+// link leads to, or the file a hard link copies.
+fn place(var a: Applier, m: ArcMember, path: Str, resolved: Str) [fs]
+    var why = disk_problem(a, m, path)
+    if str.len(why) == 0 and (m.kind == ArcSymlink or m.kind == ArcHardlink)
+        why = link_disk_problem(a, m, resolved)
     if str.len(why) > 0
         bad_member(var a, m, why)
         return
@@ -489,7 +504,8 @@ fn place(var a: Applier, m: ArcMember, path: Str) [fs]
         if not fs.symlink(m.link_target, path)
             a.fault = Some(ArcDiskFailed(path))
             return
-    else if not fs.copy(arcguard.destination(a.root, m.link_target), path)
+    else if not fs.copy(a.root + "/" + resolved, path)
+        // cov: skip — the source was checked to be a regular file just above; the copy fails only when the disk does
         a.fault = Some(ArcDiskFailed(path))
         return
     list.push(a.written, path)
@@ -516,6 +532,22 @@ fn disk_problem(a: Applier, m: ArcMember, path: Str) -> Str [fs]
         return "the path is a directory"
     if not fs.delete(path)
         return "the existing file could not be removed"
+    ""
+
+// What the disk holds that stops a link, or nothing.  The guard resolved
+// the link through the links this extraction wrote; a link already on
+// the disk along the resolved path is one the guard could not see, and
+// is refused.  A hard link copies only a regular file.
+fn link_disk_problem(a: Applier, m: ArcMember, resolved: Str) -> Str [fs]
+    var walked = a.root
+    for part in str.split(resolved, "/")
+        if str.len(part) == 0
+            continue
+        walked = walked + "/" + part
+        if fs.is_symlink(walked)
+            return "the link target passes through a link already on the disk: ${walked}"
+    if m.kind == ArcHardlink and not fs.is_file(walked)
+        return "the link target is not a regular file on the disk"
     ""
 
 // Create the directories above a path.
@@ -556,7 +588,7 @@ fn end_member(var a: Applier) [fs]
 fn restore(g: ArcGuard, path: Str, mode: Int, mtime: Int) [fs]
     let p = arcguard.policy_of(g)
     if arcguard.restores_modes(p) and mode >= 0
-        let _ = fs.set_file_mode(path, mode)
+        let _ = fs.set_file_mode(path, mode & PERMISSION_BITS)
     if arcguard.restores_times(p) and mtime >= 0
         let _ = fs.set_file_mtime(path, mtime)
 

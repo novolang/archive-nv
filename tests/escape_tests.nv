@@ -1,0 +1,496 @@
+// escape_tests.nv — archives whose links, names and sizes are built to
+// leave the extraction root or to pass its limits, extracted under every
+// policy that writes links.  Each extraction runs in a directory the test
+// creates, with a file beside the root; after it the test walks that
+// directory and requires that nothing outside the root changed and that
+// no link under the root leads out of it.
+
+use std.test
+use arcerr
+use arcfmt
+use arcguard
+use arclist
+use arcmember
+use arcread
+use arcwrite
+
+fn fmt(c: ArcContainer) -> ArcFormat
+    match arcfmt.format(c, ArcStore)
+        Ok(f)  => f
+        Err(e) =>
+            test.fail(e.message())
+            ArcFormat { container: ArcTar, codec: ArcStore }
+
+fn built(c: ArcContainer, ms: [ArcMember], data: [Bytes]) -> Bytes
+    match arcwrite.build(fmt(c), ms, data, arcwrite.with_preserve(arcwrite.options(), true))
+        Ok(b)  => b
+        Err(f) =>
+            test.fail("the writer refused: ${f.message()}")
+            bytes.zeros(0)
+
+// Members with no data of their own: links and directories.
+fn bare(ms: [ArcMember]) -> [Bytes]
+    var out: [Bytes] = []
+    for _ in ms
+        list.push(out, bytes.zeros(0))
+    out
+
+fn tar_of(ms: [ArcMember]) -> Bytes
+    built(ArcTar, ms, bare(ms))
+
+// A directory for one extraction: `<dir>/root` is the root and
+// `<dir>/secret.txt` is the file a link out of the root would reach.
+fn box() -> Str [fs]
+    let dir = fs.temp_dir()
+    test.assert(fs.mkdir_all("${dir}/root"))
+    test.assert(fs.write("${dir}/secret.txt", "OUTSIDE"))
+    dir
+
+fn status(cmd: Str) -> Int [io]
+    let (_, code) = process.run(cmd)
+    code
+
+fn under(path: Str, root: Str) -> Bool
+    path == root or str.starts_with(path, root + "/")
+
+// Every link under a directory, followed: none may lead out of the root.
+// A link whose target does not exist yet is followed by `realpath -m`,
+// which resolves the components that exist and keeps the rest.
+fn links_stay_inside(at: Str, root: Str) [io, fs]
+    for name in fs.read_dir(at)
+        let p = "${at}/${name}"
+        if fs.is_symlink(p)
+            match fs.realpath(p)
+                Some(r) => test.assert(under(r, root))
+                None    =>
+                    let (out, code) = process.run("realpath -m -- '${p}'")
+                    test.assert(code == 0)
+                    test.assert(under(str.trim(out), root))
+        else if fs.is_dir(p)
+            links_stay_inside(p, root)
+
+// Nothing beside the root changed, and no link under it leads out.
+fn contained(dir: Str) [io, fs]
+    let beside = list.sort(fs.read_dir(dir))
+    test.assert_eq(beside, ["root", "secret.txt"])
+    test.assert(fs.read("${dir}/secret.txt") == Some("OUTSIDE"))
+    let root = fs.realpath("${dir}/root") ?? "${dir}/root"
+    links_stay_inside(root, root)
+
+fn extracted(dir: Str, archive: Bytes, p: ArcPolicy) -> Result<ArcReport, ArcFault> [fs]
+    arcread.extract_bytes(archive, "${dir}/root", p)
+
+fn refused_for(r: Result<ArcReport, ArcFault>, why: Str) -> Bool
+    match r
+        Ok(_)  => false
+        Err(f) => str.contains(f.message(), why)
+
+fn symlinks() -> ArcPolicy
+    arcguard.with_symlinks(arcguard.defaults(), true)
+
+fn lenient() -> ArcPolicy
+    arcguard.with_refuse(arcguard.permissive(), false)
+
+@test
+fn test_a_link_through_a_link_this_extraction_wrote_is_resolved_before_it_is_accepted() [io, fs]
+    test.case("a link to the root, and a link that climbs through it three times")
+    let chain = tar_of([arcmember.symlink("a", "."), arcmember.symlink("c", "a/a/a/../../..")])
+    for p in [symlinks(), arcguard.permissive()]
+        let dir = box()
+        test.assert(refused_for(extracted(dir, chain, p), "leaves the extraction root"))
+        test.assert(fs.exists("${dir}/root/c") == false)
+        contained(dir)
+    test.case("and a hard link that would copy through it")
+    let copy = tar_of([arcmember.symlink("a", "."), arcmember.symlink("c", "a/a/a/../../.."),
+                       arcmember.hardlink("h", "c/secret.txt")])
+    let dir = box()
+    match extracted(dir, copy, lenient())
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 1)
+            test.assert(arcread.skipped_count(r) == 2)
+        Err(f) => test.fail(f.message())
+    test.assert(fs.exists("${dir}/root/h") == false)
+    contained(dir)
+    test.case("a link that leaves through a link inside a directory")
+    let nested = tar_of([arcmember.directory("d"), arcmember.symlink("d/up", ".."),
+                         arcmember.symlink("e", "d/up/d/up/..")])
+    let dir2 = box()
+    test.assert(refused_for(extracted(dir2, nested, arcguard.permissive()), "leaves the extraction root"))
+    contained(dir2)
+
+@test
+fn test_a_name_a_later_member_could_make_a_link_is_not_climbed_out_of() [io, fs]
+    test.case("a .. after a name nothing has made")
+    let later = tar_of([arcmember.symlink("c", "x/../y"), arcmember.symlink("x", ".")])
+    let dir = box()
+    test.assert(refused_for(extracted(dir, later, arcguard.permissive()), "has not made a directory"))
+    contained(dir)
+    test.case("a .. after a file, which a later member could replace by a link")
+    let file = built(ArcTar, [arcmember.file("f", 1), arcmember.symlink("c", "f/../y"), arcmember.symlink("f", ".")],
+                     [bytes.from_str("x"), bytes.zeros(0), bytes.zeros(0)])
+    let dir2 = box()
+    test.assert(refused_for(extracted(dir2, file, arcguard.permissive()), "has not made a directory"))
+    contained(dir2)
+    test.case("a name nothing has made may come last, and a later link there stays inside")
+    let tail = tar_of([arcmember.symlink("c", "x/z"), arcmember.symlink("x", ".")])
+    let dir3 = box()
+    match extracted(dir3, tail, arcguard.permissive())
+        Ok(r)  => test.assert(arcread.written_count(r) == 2)
+        Err(f) => test.fail(f.message())
+    contained(dir3)
+    test.case("the link's own new directories may be climbed out of")
+    let own = tar_of([arcmember.symlink("a/b/l", "../../c")])
+    let dir4 = box()
+    match extracted(dir4, own, symlinks())
+        Ok(r)  => test.assert(arcread.written_count(r) == 1)
+        Err(f) => test.fail(f.message())
+    test.assert(fs.read_link("${dir4}/root/a/b/l") == Some("../../c"))
+    contained(dir4)
+
+@test
+fn test_a_loop_of_links_is_refused_after_a_bounded_number_of_steps() [io, fs]
+    let cycle = tar_of([arcmember.symlink("a", "b"), arcmember.symlink("b", "a"), arcmember.symlink("c", "a/x")])
+    let dir = box()
+    test.assert(refused_for(extracted(dir, cycle, arcguard.permissive()), "more than 40 links"))
+    contained(dir)
+    test.case("a target of more segments than the bound")
+    let long = tar_of([arcmember.symlink("c", str.repeat("./", 5000) + "x")])
+    test.assert(refused_for(extracted(box(), long, arcguard.permissive()), "4096 segments"))
+
+@test
+fn test_a_link_already_in_the_destination_is_not_followed() [io, fs]
+    let dir = box()
+    test.assert(fs.symlink(dir, "${dir}/root/pre"))
+    test.case("a link whose target passes through it")
+    let sym = tar_of([arcmember.symlink("c", "pre/secret.txt")])
+    test.assert(refused_for(extracted(dir, sym, arcguard.permissive()), "already on the disk"))
+    test.assert(fs.exists("${dir}/root/c") == false)
+    test.case("a file below it")
+    let file = built(ArcTar, [arcmember.file("pre/new.txt", 1)], [bytes.from_str("n")])
+    test.assert(refused_for(extracted(dir, file, arcguard.permissive()), "link on the disk"))
+    test.assert(fs.exists("${dir}/new.txt") == false)
+    test.case("a hard link through it")
+    let hard = tar_of([arcmember.hardlink("h", "pre/secret.txt")])
+    test.assert(refused_for(extracted(dir, hard, arcguard.permissive()), "not a file this extraction wrote"))
+    test.assert(fs.exists("${dir}/root/h") == false)
+    test.case("a hard link to a file this extraction wrote, through a link already on the disk")
+    test.assert(fs.mkdir_all("${dir}/root/real"))
+    let via = built(ArcTar,
+        [arcmember.file("real/f", 1), arcmember.hardlink("h2", "real/f")],
+        [bytes.from_str("r"), bytes.zeros(0)])
+    match extracted(dir, via, arcguard.permissive())
+        Ok(_)  => test.assert(fs.read("${dir}/root/h2") == Some("r"))
+        Err(f) => test.fail(f.message())
+    test.assert(fs.delete("${dir}/root/pre"))
+    contained(dir)
+
+@test
+fn test_a_hard_link_copies_only_a_regular_file_this_extraction_wrote() [io, fs]
+    test.case("through a link the extraction wrote, to a file it wrote")
+    let ok = built(ArcTar, [arcmember.directory("d"), arcmember.file("d/f", 4), arcmember.symlink("l", "d"),
+                            arcmember.hardlink("h", "l/f")],
+                   [bytes.zeros(0), bytes.from_str("data"), bytes.zeros(0), bytes.zeros(0)])
+    let dir = box()
+    match extracted(dir, ok, arcguard.permissive())
+        Ok(r)  => test.assert(arcread.written_count(r) == 4)
+        Err(f) => test.fail(f.message())
+    test.assert(fs.read("${dir}/root/h") == Some("data"))
+    test.assert(fs.is_symlink("${dir}/root/h") == false)
+    contained(dir)
+    test.case("to a directory, and to a link")
+    let dirlink = tar_of([arcmember.directory("d"), arcmember.hardlink("h", "d")])
+    test.assert(refused_for(extracted(box(), dirlink, arcguard.permissive()), "not a file this extraction wrote"))
+    test.case("a hard link's bytes count against the total")
+    var ms: [ArcMember] = [arcmember.file("f", 10)]
+    var data: [Bytes] = [bytes.zeros(10)]
+    for i in 0..5
+        list.push(ms, arcmember.hardlink("h${i}", "f"))
+        list.push(data, bytes.zeros(0))
+    let p = arcguard.with_limits(arcguard.with_hardlinks(arcguard.defaults(), true), -1, 40, -1, -1)
+    let dir2 = box()
+    test.assert(refused_for(extracted(dir2, built(ArcTar, ms, data), p), "more than 40 bytes"))
+    test.assert(fs.exists("${dir2}/root/h3") == false)
+    contained(dir2)
+
+@test
+fn test_a_directory_is_not_replaced_by_a_link_after_files_were_written_into_it() [io, fs]
+    let swap = built(ArcTar, [arcmember.directory("d"), arcmember.file("d/f", 1), arcmember.symlink("d", "e"),
+                              arcmember.file("d/g", 1)],
+                     [bytes.zeros(0), bytes.from_str("f"), bytes.zeros(0), bytes.from_str("g")])
+    let dir = box()
+    test.assert(refused_for(extracted(dir, swap, arcguard.permissive()), "would replace the directory d"))
+    test.assert(fs.is_symlink("${dir}/root/d") == false)
+    contained(dir)
+
+@test
+fn test_names_that_differ_from_a_link_only_by_case_are_refused() [io, fs]
+    test.case("a member below such a name")
+    let below = built(ArcTar,
+        [arcmember.symlink("A", "."), arcmember.file("a/x", 1)],
+        [bytes.zeros(0), bytes.from_str("x")])
+    test.assert(refused_for(extracted(box(), below, arcguard.permissive()), "differs only by case"))
+    test.case("a link target through such a name")
+    let through = tar_of([arcmember.symlink("A", "sub"), arcmember.symlink("c", "a/../..")])
+    test.assert(refused_for(extracted(box(), through, arcguard.permissive()), "differs only by case"))
+
+@test
+fn test_the_classic_names_are_refused_under_every_policy() [io, fs]
+    for name in ["/abs.txt", "C:/drive.txt", "a\\..\\..\\up.txt", "../up.txt", "dot.", "space ", "a./b"]
+        let a = built(ArcTar, [arcmember.file(name, 1)], [bytes.from_str("x")])
+        for p in [arcguard.defaults(), arcguard.permissive()]
+            let dir = box()
+            match extracted(dir, a, p)
+                Ok(_)  => test.fail("the name ${name} was written")
+                Err(f) => test.assert(arcerr.is_policy_fault(f))
+            test.assert(list.len(fs.read_dir("${dir}/root")) == 0)
+            contained(dir)
+    test.case("a NUL in a name, which a tar header cannot carry, is refused by the guard")
+    let (_, v) = arcguard.judge(arcguard.guard("/r", arcguard.permissive()), arcmember.file("a\0b", 1))
+    test.assert(arcguard.verdict_name(v) == "refuse")
+    test.case("a FIFO is not made")
+    let fifo = ArcMember { name: "pipe", kind: ArcOther, size: 0, packed_size: -1, mode: 420, mtime: -1,
+                           link_target: "", raw_kind: 54 }
+    let dir = box()
+    match extracted(dir, tar_of([fifo]), lenient())
+        Ok(r)  => test.assert(arcread.written_count(r) == 0)
+        Err(f) => test.assert(arcerr.is_policy_fault(f))
+    test.assert(fs.exists("${dir}/root/pipe") == false)
+
+@test
+fn test_set_user_and_group_id_bits_are_not_restored() [io, fs]
+    let a = built(ArcTar, [arcmember.with_mode(arcmember.directory("d"), 0o3775),
+                           arcmember.with_mode(arcmember.file("d/run", 1), 0o6755)],
+                  [bytes.zeros(0), bytes.from_str("x")])
+    let dir = box()
+    match extracted(dir, a, arcguard.permissive())
+        Ok(_)  =>
+            test.assert((fs.file_mode("${dir}/root/d/run") ?? 0) == 0o755)
+            test.assert((fs.file_mode("${dir}/root/d") ?? 0) == 0o775)
+        Err(f) => test.fail(f.message())
+    contained(dir)
+
+// The offset of each central directory record of a zip.
+fn central_records(z: Bytes) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i + 4 <= bytes.len(z)
+        if (bytes.byte_at(z, i) ?? 0) == 0x50 and (bytes.byte_at(z, i + 1) ?? 0) == 0x4b
+                and (bytes.byte_at(z, i + 2) ?? 0) == 1 and (bytes.byte_at(z, i + 3) ?? 0) == 2
+            list.push(out, i)
+        i = i + 1
+    out
+
+@test
+fn test_a_zip_is_held_to_the_same_rules_and_to_its_limits_before_it_is_decoded() [io, fs]
+    test.case("two members whose data overlap")
+    var z = built(ArcZip,
+        [arcmember.file("a", 4), arcmember.file("b", 4)],
+        [bytes.from_str("aaaa"), bytes.from_str("aaaa")])
+    let recs = central_records(z)
+    test.assert(list.len(recs) == 2)
+    for k in 0..4
+        bytes.set_u8(z, recs[1] + 42 + k, bytes.byte_at(z, recs[0] + 42 + k) ?? 0)
+    let dir = box()
+    test.assert(refused_for(extracted(dir, z, arcguard.defaults()), "overlaps"))
+    test.assert(list.len(fs.read_dir("${dir}/root")) == 0)
+    test.case("a chain of symbolic links")
+    let chain = built(ArcZip, [arcmember.symlink("a", "."), arcmember.symlink("c", "a/a/a/../../..")],
+                      [bytes.from_str("."), bytes.from_str("a/a/a/../../..")])
+    let dir2 = box()
+    test.assert(refused_for(extracted(dir2, chain, arcguard.permissive()), "leaves the extraction root"))
+    contained(dir2)
+    test.case("a member over the member limit is refused by its size, before its data is decoded")
+    var big = built(ArcZip, [arcmember.file("big", 64)], [bytes.zeros(64)])
+    let data_at = 30 + 3
+    bytes.set_u8(big, data_at, 0xFF)
+    let small = arcguard.with_limits(arcguard.defaults(), 32, -1, -1, -1)
+    test.assert(refused_for(extracted(box(), big, small), "the limit is 32"))
+    test.case("a listing reads no member's data")
+    match arclist.list_bytes(big)
+        Ok(l)  => test.assert(arclist.count(l) == 1)
+        Err(f) => test.fail(f.message())
+    test.case("members whose data together pass the total stop before the second is decoded")
+    let two = built(ArcZip, [arcmember.file("a", 30), arcmember.file("b", 30)], [bytes.zeros(30), bytes.zeros(30)])
+    let total = arcguard.with_limits(arcguard.defaults(), -1, 50, -1, -1)
+    let dir3 = box()
+    match extracted(dir3, two, total)
+        Ok(_)  => test.fail("two members past the total were extracted")
+        Err(f) => test.assert(str.contains(f.message(), "50"))
+    test.assert(fs.exists("${dir3}/root/b") == false)
+
+@test
+fn test_the_guard_is_a_value_and_its_cost_grows_with_the_members() [io]
+    test.case("an older guard answers as it did before a newer one was made")
+    let g = arcguard.guard("/r", arcguard.permissive())
+    let (g1, _) = arcguard.judge(g, arcmember.symlink("a", "."))
+    let (_, newer) = arcguard.judge(g1, arcmember.file("a/x", 1))
+    let (g2, older) = arcguard.judge(g, arcmember.file("a/x", 1))
+    test.assert(arcguard.verdict_name(newer) == "refuse")
+    test.assert(arcguard.verdict_name(older) == "write")
+    let (_, again) = arcguard.judge(g1, arcmember.file("a/y", 1))
+    test.assert(arcguard.verdict_name(again) == "refuse")
+    let (_, branch) = arcguard.judge(g2, arcmember.symlink("a/l", "x"))
+    test.assert(arcguard.verdict_name(branch) == "write")
+    test.case("50000 members in one directory and 50000 nested ones are judged in one pass each")
+    var flat = arcguard.guard("/r", arcguard.permissive())
+    for i in 0..50000
+        let (next, v) = arcguard.judge(flat, arcmember.file("d/f${i}", 1))
+        flat = next
+        test.assert(arcguard.verdict_name(v) == "write")
+    test.assert(arcguard.seen(flat) == 50000)
+    var deep = arcguard.guard("/r", arcguard.permissive())
+    var path = "d"
+    for i in 0..2000
+        let (next, _) = arcguard.judge(deep, arcmember.directory(path))
+        deep = next
+        path = path + "/d"
+    test.assert(arcguard.seen(deep) == 2000)
+    test.case("link_destination says where a link leads")
+    test.assert(arcguard.link_destination(g1, arcmember.symlink("b", "a/a/x")) == Some("x"))
+    test.assert(arcguard.link_destination(g1, arcmember.symlink("b", "..")) == None)
+    test.assert(arcguard.link_destination(g1, arcmember.hardlink("b", "../x")) == None)
+    test.assert(arcguard.link_destination(g1, arcmember.file("b", 1)) == None)
+
+// Write a little-endian 32-bit value into an archive.
+fn put_u32(var z: Bytes, at: Int, v: Int)
+    for k in 0..4
+        bytes.set_u8(z, at + k, (v >> (8 * k)) & 255)
+
+fn zip_refused(z: Bytes, why: Str) -> Bool [fs]
+    refused_for(extracted(box(), z, arcguard.defaults()), why)
+
+@test
+fn test_a_zip_entry_that_points_outside_its_archive_is_damaged() [io, fs]
+    let base = built(ArcZip, [arcmember.file("a", 4)], [bytes.from_str("aaaa")])
+    let rec = central_records(base)[0]
+    test.case("a local header past the end")
+    var far = bytes.clone(base)
+    put_u32(var far, rec + 42, 100000)
+    test.assert(zip_refused(far, "damaged"))
+    test.case("a local header where there is none")
+    var off = bytes.clone(base)
+    put_u32(var off, rec + 42, 2)
+    match extracted(box(), off, arcguard.defaults())
+        Ok(_)  => test.fail("an entry with no local header was extracted")
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+    test.case("data that runs past the end")
+    var long = bytes.clone(base)
+    put_u32(var long, rec + 20, 100000)
+    match extracted(box(), long, arcguard.defaults())
+        Ok(_)  => test.fail("an entry longer than the archive was extracted")
+        Err(f) => test.assert(arcerr.is_archive_fault(f))
+    test.case("a symbolic link whose stored target is longer than any path")
+    let t = str.repeat("a/", 2500)
+    let link = built(ArcZip, [arcmember.symlink("l", t)], [bytes.from_str(t)])
+    match arclist.list_bytes(link)
+        Ok(_)  => test.fail("a link target of 5000 bytes was read")
+        Err(f) => test.assert(str.contains(f.message(), "4096"))
+
+@test
+fn test_the_guard_keeps_one_node_per_name() [io, fs]
+    test.case("a directory twice, and a file written over a file")
+    let twice = built(ArcTar, [arcmember.directory("d"), arcmember.directory("d"), arcmember.file("d/f", 1),
+                               arcmember.file("d/f", 2), arcmember.hardlink("h", "d/f")],
+                      [bytes.zeros(0), bytes.zeros(0), bytes.from_str("1"), bytes.from_str("22"), bytes.zeros(0)])
+    let dir = box()
+    match extracted(dir, twice, arcguard.permissive())
+        Ok(r)  => test.assert(arcread.written_count(r) == 5)
+        Err(f) => test.fail(f.message())
+    test.assert(fs.read("${dir}/root/h") == Some("22"))
+    contained(dir)
+    test.case("an older guard judged after a newer one was made from it")
+    let (g1, _) = arcguard.judge(arcguard.guard("/r", arcguard.permissive()), arcmember.symlink("a", "."))
+    let (g2, _) = arcguard.judge(g1, arcmember.directory("b"))
+    let (_, newer) = arcguard.judge(g2, arcmember.symlink("c", "b/.."))
+    let (_, older) = arcguard.judge(g1, arcmember.symlink("c", "b/.."))
+    test.assert(arcguard.verdict_name(newer) == "write")
+    test.assert(str.contains(arcguard.verdict_reason(older), "has not made a directory"))
+    test.case("a hard link through a name that differs from a link only by case")
+    let (g3, _) = arcguard.judge(g2, arcmember.file("f", 1))
+    let (_, folded) = arcguard.judge(g3, arcmember.hardlink("h", "A/f"))
+    test.assert(str.contains(arcguard.verdict_reason(folded), "only by case"))
+
+@test
+fn test_a_hard_link_to_what_the_disk_holds_instead_is_not_copied() [io, fs]
+    let dir = box()
+    test.assert(fs.mkdir_all("${dir}/root/f"))
+    let a = built(ArcTar,
+        [arcmember.file("f", 1), arcmember.hardlink("h", "f")],
+        [bytes.from_str("x"), bytes.zeros(0)])
+    let p = arcguard.with_overwrite(lenient(), false)
+    match extracted(dir, a, p)
+        Ok(r)  =>
+            test.assert(arcread.written_count(r) == 0)
+            test.assert(arcread.skipped_count(r) == 2)
+        Err(f) => test.fail(f.message())
+    test.assert(fs.exists("${dir}/root/h") == false)
+    contained(dir)
+
+// A seeded pseudo-random sequence, so a failing run can be repeated.
+struct Rng
+    var state: Int
+
+fn next_below(var r: Rng, n: Int) -> Int
+    r.state = (r.state * 1103515245 + 12345) % 2147483648
+    r.state % n
+
+// Seeds of every shape the mutator starts from: links in chains, links
+// over directories, hard links, nested names, and a zip.
+fn seeds() -> [Bytes]
+    let names = [arcmember.directory("d"), arcmember.file("d/f", 4), arcmember.symlink("a", "."),
+                 arcmember.symlink("d/up", ".."), arcmember.symlink("c", "a/d/up/d"),
+                 arcmember.hardlink("h", "d/f"), arcmember.file("a/x", 1), arcmember.file("c/f", 1)]
+    let data = [bytes.zeros(0), bytes.from_str("data"), bytes.zeros(0), bytes.zeros(0), bytes.zeros(0),
+                bytes.zeros(0), bytes.from_str("x"), bytes.from_str("y")]
+    let zipped = [arcmember.directory("d"), arcmember.file("d/f", 4), arcmember.symlink("a", "."),
+                  arcmember.symlink("c", "a/a/.."), arcmember.file("a/x", 1)]
+    let zdata = [bytes.zeros(0), bytes.from_str("data"), bytes.from_str("."), bytes.from_str("a/a/.."),
+                 bytes.from_str("x")]
+    [built(ArcTar, names, data), built(ArcZip, zipped, zdata)]
+
+// Change one archive at random: bytes changed, link names and targets
+// swapped for climbing ones, runs removed and copied.
+fn mutate(var r: Rng, seed: Bytes) -> Bytes
+    var out = bytes.clone(seed)
+    let n = bytes.len(out)
+    let how = next_below(var r, 4)
+    if how == 0
+        for _ in 0..1 + next_below(var r, 8)
+            bytes.set_u8(out, next_below(var r, n), next_below(var r, 256))
+    else if how == 1
+        let words = [".", "..", "/", "a", "d", "up", "A"]
+        let at = next_below(var r, n)
+        for k in 0..math.min(8, n - at)
+            let w = words[next_below(var r, list.len(words))]
+            bytes.set_u8(out, at + k, bytes.byte_at(bytes.from_str(w), 0) ?? 46)
+    else if how == 2
+        let at = next_below(var r, n)
+        let len = math.min(next_below(var r, 600), n - at)
+        out = bytes.concat([bytes.slice(out, 0, at), bytes.slice(out, at + len, n)])
+    else
+        let at = next_below(var r, n)
+        let len = math.min(next_below(var r, 1024), n - at)
+        out = bytes.concat([bytes.slice(out, 0, at), bytes.slice(out, at, at + len), bytes.slice(out, at, n)])
+    out
+
+@test
+fn test_mutated_archives_never_write_outside_the_root() [io, fs]
+    var r = Rng { state: 20261205 }
+    let all = seeds()
+    let policies = [arcguard.defaults(), arcguard.permissive(), lenient()]
+    var linked = 0
+    for i in 0..600
+        let a = mutate(var r, all[i % list.len(all)])
+        let dir = box()
+        match extracted(dir, a, policies[i % 3])
+            Ok(_)  =>
+                if fs.is_symlink("${dir}/root/a")
+                    linked = linked + 1
+            Err(_) => ()
+        contained(dir)
+        match arclist.list_bytes(a)
+            Ok(l)  => test.assert(arclist.count(l) >= 0)
+            Err(f) => test.assert(str.len(f.message()) > 0)
+        test.assert(status("rm -rf -- '${dir}'") == 0)
+    test.case("the loop reached archives whose links were written")
+    test.assert(linked > 20)

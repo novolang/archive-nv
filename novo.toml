@@ -1,6 +1,6 @@
 [package]
 name        = "archive-nv"
-version     = "0.1.2"
+version     = "0.2.0"
 description = "Tar and zip on the filesystem, over the codec packages that own the formats.  The load-bearing interface is ArcGuard: every destination path is decided by a `[]` function that judges a member against the extraction root AND against what the extraction has already created, so the symlink escape a textual check cannot see is refused by name.  Create from a directory walk with reproducible ordering, extract with the traversal rules stated and tested, list without extracting, and stream through a caller's Read or Write so a network body needs no temporary file."
 license     = "Apache-2.0"
 
@@ -43,7 +43,7 @@ novo        = ">= 0.26.3"
 # its own: `arclist` and `arcread` drive tar-nv's event reader and
 # zip-nv's range reader, and `arcwrite` drives their writers.  The
 # README names every call.
-tar-nv   = "^0.1.0"
+tar-nv   = "^0.1.2"
 zip-nv   = "^0.1.0"
 
 # The codecs, by registry range.  Each is `core` and each is optional

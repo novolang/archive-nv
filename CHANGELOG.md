@@ -5,6 +5,51 @@ All notable changes to archive-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.0 — 2026-12-05
+
+The minor number moves because `arcguard.judge` now refuses some archives
+0.1.2 extracted (a hard link that comes before the file it names, a link
+target that climbs out of a name the archive has not made yet), and
+because the fields of `ArcGuard` and `ArcPump` changed.
+
+### Security
+
+- A symbolic link's target is resolved one segment at a time against the
+  tree the extraction has built, following the links it wrote, at most
+  40 of them and 4096 segments.  A `..` is taken only after a directory
+  the extraction made or the link's own new parent directories.  A
+  target that leaves the root is refused.
+- A hard link must name a regular file this extraction already wrote,
+  resolved the same way, and its copy counts against `max_total_bytes`.
+- A member below a file the extraction wrote, below a name that differs
+  from a link it wrote only by case, or replacing a directory it wrote,
+  is refused.
+- A link's resolved target is checked on the disk for a link the
+  extraction did not write, so nothing is written or copied through one.
+- A name segment that ends in a dot or a space is refused.
+- Modes are restored without the set-user-ID, set-group-ID and sticky
+  bits.
+- A zip whose members' data overlap is refused.  A zip's members are
+  decoded one at a time, a member over `max_member_bytes` is judged by
+  its declared size without being decoded, and the decoded total is
+  checked before each member.  A listing decodes no member's data except
+  a link target, which may be at most 4096 bytes.
+
+### Added
+
+- `arcguard.link_destination`, where a link resolves to under a guard.
+- `arcpump.pump_with`, a pump bounded by a policy's limits;
+  `arcpump.names_only`, a pump for a listing; and `arcpump.end_step`,
+  which hands out a zip's members one call at a time.
+- `docs/security.md`.
+
+### Changed
+
+- The guard keeps the tree in maps, so judging a member no longer takes
+  time that grows with the members before it.
+- tar-nv is taken at 0.1.2 or newer, the release that checks every
+  number it takes from an archive.
+
 ## 0.1.2 — 2026-11-30
 
 ### Fixed

@@ -20,40 +20,50 @@
 // And because it performs nothing, the whole rule set is a test with a
 // table of malicious names and no disk anywhere near it.
 //
-// THE FOUR TEXTUAL RULES, which every extractor has and which are the
-// easy half:
+// THE RULES FOR A NAME, which every extractor has:
 //
 //   1. An ABSOLUTE member name is refused.  `/etc/passwd` in a tar is
 //      legal tar and is never what the person unpacking it wanted.
-//      Windows drive letters and UNC paths count.
+//      Windows drive letters, UNC paths and backslashes count.
 //   2. A `..` SEGMENT is refused.  Not stripped — refused — because
 //      stripping turns `../../etc/passwd` into `etc/passwd` and writes
 //      a file the archive did not describe.
-//   3. A member that NORMALISES outside the root is refused, which
-//      catches `a/../../b` that rules 1 and 2 read as safe segment by
-//      segment.
-//   4. An EMPTY name, a `.` on its own, and a name with a NUL in it
-//      are refused.
+//   3. An EMPTY name, a `.` on its own, a name with a NUL in it, and a
+//      segment that ends in a dot or a space are refused.  Windows drops
+//      that dot or space, so the name on the disk would not be the name
+//      that was judged.
 //
-// AND THE RULE THE TEXTUAL CHECKS CANNOT SEE, which is the half that
-// matters.  A member named `a/b` is safe by all four rules.  If an
-// EARLIER member of the same archive created `a` as a symbolic link to
-// `/etc`, then writing `a/b` writes `/etc/b` — and nothing about `a/b`
-// says so.  This is the real tar escape, and a stateless checker cannot
-// refuse it.
+// AND THE RULE A NAME CANNOT SHOW.  A member named `a/b` passes every
+// rule above, yet where it lands depends on what `a` is when it is
+// written.  So `ArcGuard` is a VALUE THAT REMEMBERS the tree this
+// extraction has built: every directory, file and link it wrote, by
+// parent and name.  `judge` takes one and answers a new one.
 //
-// So `ArcGuard` is a VALUE THAT REMEMBERS: which directories this
-// extraction created, and which members were links.  `judge` takes one
-// and answers a new one, and a member whose parent this extraction made
-// into a link is `ArcRefuse` with a reason naming the link.  That is
-// why this is a guard and not a predicate, and it is the single
-// decision the whole package is arranged around.
+//   - A member whose path passes through a link or a file this
+//     extraction wrote is refused, and so is one whose name differs from
+//     such a link's only by case, since a file system that folds case
+//     makes them one name.
+//   - A member that would replace a directory this extraction wrote with
+//     anything else is refused.
+//   - A symbolic link's target is resolved one segment at a time against
+//     the tree: a link met on the way is followed, at most 40 of them,
+//     and a `..` is taken only after a directory this extraction made or
+//     the link's own new parent directories.  A target that leaves the
+//     root, or climbs out of a name the guard has not seen made, is
+//     refused.
+//   - A hard link's target is resolved the same way and must end at a
+//     regular file this extraction wrote.  Its bytes count against the
+//     total like the file's own.
 //
-// A HARD LINK IS THE SAME PROBLEM WEARING A DIFFERENT HAT: a tar hard
-// link whose target is outside the root would give the extraction a
-// handle on a file it may not have.  Link targets are judged by the
-// same function as member names.
+// The disk is checked by `arcread` for what the guard cannot see: a link
+// already in the destination along a path is refused, and nothing is
+// written through a link.
 //
+// The tree is kept in maps keyed by a node's parent and name, so judging
+// a member costs time in proportion to its own segments and the links it
+// meets, not to the members before it.  A guard is still a value: an
+// older guard answers as it did when it was made.
+
 // SKIP AND REFUSE ARE DIFFERENT ANSWERS, and the policy chooses.
 // Refusing stops the extraction; skipping omits the member and carries
 // on.  A backup tool restoring a thousand files wants to skip the
@@ -139,27 +149,54 @@ pub enum ArcVerdict
 
 // What an extraction has created so far, and the root it may not leave.
 //
-// The state is what distinguishes this from a predicate.  `created` is
-// every directory this extraction made, and `links` is every member it
-// wrote as a symbolic or hard link — because a member whose PARENT is
-// one of those links is an escape that no amount of looking at its own
-// name can find.
+// The state is what distinguishes this from a predicate.  The guard
+// records every directory, file and symbolic link the extraction made,
+// as a tree of nodes, and where each link points.  A member whose path
+// passes through one of those links, and a link whose target resolves
+// outside the root through them, are refused — an escape that no amount
+// of looking at a member's own name can find.
+//
+// A guard is a value: judging a member answers a new guard and leaves
+// the old one answering as it did.  The tree is held in maps shared by
+// a guard and the guards judged after it, and `steps` says how much of
+// the shared history a guard has seen; a guard judged again after a
+// newer one copies its own state first.
 pub struct ArcGuard
     // The extraction root, absolute, with no trailing separator.
     // Every accepted path is under it.
     root: Str
     // What may be extracted.
     policy: ArcPolicy
-    // Every directory path this extraction created, relative to the
-    // root.
-    created: [Str]
-    // Every member this extraction wrote as a link, relative to the
-    // root.  A member under one of these is refused.
-    links: [Str]
+    // The node a name leads to from its parent node, keyed
+    // `"<parent>/<name>"`.  The root is node 0.
+    children: HashMap<Str, Int>
+    // The link nodes keyed by their parent and their name in lower
+    // case, so a name that differs from a link's only by case is found.
+    folded: HashMap<Str, Int>
+    // Each node's latest step: its parent, its name, its kind, a link's
+    // target and a file's size.
+    nodes: HashMap<Int, Step>
+    // Every step this extraction has recorded, numbered from 0.
+    history: HashMap<Int, Step>
+    // At key 0, how many steps of `history` the three maps above
+    // reflect.
+    head: HashMap<Int, Int>
+    // How many steps this guard has recorded.
+    steps: Int
     // How many members have been judged.
     seen: Int
     // How many bytes the accepted members sum to.
     total_bytes: Int
+
+// One change to the recorded tree: a node made, or a node's kind
+// changed.  `parent` is -1 for a change to a node that exists.
+struct Step
+    id: Int
+    parent: Int
+    part: Str
+    kind: Int
+    target: Str
+    size: Int
 
 // The safe policy: refuse on a bad member, no links, no modes, no
 // times, no overwrite, and the four limits at their defaults.
@@ -471,7 +508,11 @@ pub fn max_total_bytes_of(p: ArcPolicy) -> Int []
 //     println(arcguard.root_of(g))
 // ```
 pub fn guard(root: Str, p: ArcPolicy) -> ArcGuard []
-    ArcGuard { root: trim_root(root), policy: p, created: [], links: [], seen: 0, total_bytes: 0 }
+    var head: HashMap<Int, Int> = HashMap.new()
+    head.set(0, 0)
+    ArcGuard { root: trim_root(root), policy: p, children: HashMap.new(), folded: HashMap.new(),
+               nodes: HashMap.new(), history: HashMap.new(), head: head, steps: 0, seen: 0,
+               total_bytes: 0 }
 
 // The guard's root.
 //
@@ -501,11 +542,15 @@ pub fn policy_of(g: ArcGuard) -> ArcPolicy []
 //
 // `[]`.  The extractor calls this for every member and builds a
 // destination path no other way.  The new guard records what the
-// verdict implies — a directory created, a link written, a byte count
-// — so that the NEXT member is judged against what this one did.
+// verdict implies — a directory created, a file or a link written, a
+// byte count — so that the NEXT member is judged against what this one
+// did.
 //
-// A member whose parent this extraction wrote as a link is
+// A member whose path passes through a link this extraction wrote is
 // `ArcRefuse`, and that is the escape a stateless checker cannot see.
+// A symbolic link's target is resolved step by step through the links
+// already written, and a hard link must name a file already written;
+// `link_destination` says where each resolves.
 //
 // ```novo
 // use arcguard
@@ -518,26 +563,66 @@ pub fn policy_of(g: ArcGuard) -> ArcPolicy []
 //     println(arcguard.verdict_name(v))
 // ```
 pub fn judge(g: ArcGuard, m: arcmember.ArcMember) -> (ArcGuard, ArcVerdict) []
-    let g1 = ArcGuard { root: g.root, policy: g.policy, created: g.created, links: g.links,
-                        seen: g.seen + 1, total_bytes: g.total_bytes }
+    let now = current(g)
+    let g1 = advanced(now, now.steps, now.seen + 1, now.total_bytes)
     let why = refusal(g1, m)
     if str.len(why) > 0
         return (g1, unwelcome(g1.policy, why, m.name))
     let name = normalise(m.name)
-    let dest = g1.root + "/" + name
-    var created = g1.created[:]
-    var links = g1.links[:]
+    let parts = str.split(name, "/")
+    let (dir, made) = record_parents(g1, g1.steps, list.take(parts, list.len(parts) - 1))
+    let leaf = parts[list.len(parts) - 1]
+    var steps = made
     var total = g1.total_bytes
-    if m.kind == ArcDirectory
-        created = with_dirs(created, name, true)
-    else if m.kind == ArcFile
-        created = with_dirs(created, name, false)
-        total = total + math.max(m.size, 0)
-    else
-        links = with_link(links, name)
-    (ArcGuard { root: g1.root, policy: g1.policy, created: created, links: links, seen: g1.seen,
-                total_bytes: total },
-                ArcWrite(dest))
+    match m.kind
+        ArcDirectory =>
+            steps = record(g1, steps, dir, leaf, NODE_DIR, "", 0)
+        ArcSymlink   =>
+            steps = record(g1, steps, dir, leaf, NODE_LINK, str.replace(m.link_target, "\\", "/"), 0)
+        ArcHardlink  =>
+            let size = hard_link_size(g1, m)
+            steps = record(g1, steps, dir, leaf, NODE_FILE, "", size)
+            total = total + size
+        _            =>
+            steps = record(g1, steps, dir, leaf, NODE_FILE, "", math.max(m.size, 0))
+            total = total + math.max(m.size, 0)
+    (advanced(g1, steps, g1.seen, total), ArcWrite(g1.root + "/" + name))
+
+// Where a link member resolves to, relative to the root, judged against
+// what the guard has recorded, or `None` when it does not resolve inside
+// the root.
+//
+// A symbolic link's target is read from the link's own directory and
+// followed through the links this extraction wrote; the answer is the
+// path a program following the new link reaches.  A hard link's target
+// is read from the root, and the answer is the path of the file it
+// copies.  An extractor checks the answer against the disk before it
+// makes the link, since the disk may hold links of its own.  Any other
+// member answers `None`.
+//
+// ```novo
+// use arcguard
+// use arcmember
+//
+// fn main() [io]
+//     let g = arcguard.guard("/srv/unpack", arcguard.with_symlinks(arcguard.defaults(), true))
+//     match arcguard.link_destination(g, arcmember.symlink("docs/latest", "../v2"))
+//         Some(p) => println(p)                            // v2
+//         None    => println("outside the root")
+// ```
+pub fn link_destination(g: ArcGuard, m: arcmember.ArcMember) -> ?Str []
+    let now = current(g)
+    let name = normalise(m.name)
+    match m.kind
+        ArcSymlink  =>
+            match resolve(now, parent_parts(name), str.replace(m.link_target, "\\", "/"))
+                Ok(r)  => Some(spelled(now, r))
+                Err(_) => None
+        ArcHardlink =>
+            match resolve(now, [], normalise(m.link_target))
+                Ok(r)  => Some(spelled(now, r))
+                Err(_) => None
+        _           => None
 
 // The same decision for a member NAME alone, with no guard and no
 // state.
@@ -706,7 +791,8 @@ fn trim_root(root: Str) -> Str
     r
 
 // What is wrong with a member name by the textual rules, as a sentence,
-// or nothing.
+// or nothing.  A segment that ends in a dot or a space is refused too:
+// Windows drops the ending, so the name would be written as another.
 fn name_problem(member: Str) -> Str
     if str.contains(member, "\0")
         return "the name contains a NUL"
@@ -718,6 +804,8 @@ fn name_problem(member: Str) -> Str
     for part in str.split(swapped, "/")
         if part == ".."
             return "the name has a .. segment"
+        if part != "." and (str.ends_with(part, ".") or str.ends_with(part, " "))
+            return "a segment of the name ends in a dot or a space"
     if str.len(normalise(member)) == 0
         return "the name is empty"
     ""
@@ -730,25 +818,27 @@ fn refusal(g: ArcGuard, m: ArcMember) -> Str
     if str.len(textual) > 0
         return textual
     let name = normalise(m.name)
+    let under = link_on_path(g, name)
+    if str.len(under) > 0
+        return under
     match m.kind
         ArcOther    =>
             return "a member of this kind cannot be written to a disk"
         ArcSymlink  =>
             if not p.allow_symlinks
                 return "the policy writes no symbolic links"
-            let t = link_problem(name, m.link_target)
+            let t = link_problem(g, name, m.link_target)
             if str.len(t) > 0
                 return t
         ArcHardlink =>
             if not p.allow_hardlinks
                 return "the policy writes no hard links"
-            let t = name_problem(m.link_target)
+            let t = hard_link_problem(g, m.link_target)
             if str.len(t) > 0
-                return "the link target: " + t
+                return t
         _           => 0
-    let under = link_above(g.links, name)
-    if str.len(under) > 0
-        return "the member lies below the link ${under}, which this extraction wrote"
+    if m.kind != ArcDirectory and kind_at(g, name) == NODE_DIR
+        return "the member would replace the directory ${name}, which this extraction made"
     if p.max_depth >= 0 and depth_of(name) > p.max_depth
         return "the name nests ${depth_of(name)} deep and the limit is ${p.max_depth}"
     if p.max_component_bytes >= 0
@@ -757,16 +847,21 @@ fn refusal(g: ArcGuard, m: ArcMember) -> Str
                 return "a name component is ${str.len(part)} bytes and the limit is ${p.max_component_bytes}"
     if p.max_members >= 0 and g.seen > p.max_members
         return "the archive holds more than ${p.max_members} members"
-    if p.max_member_bytes >= 0 and m.size > p.max_member_bytes
-        return "the member is ${m.size} bytes and the limit is ${p.max_member_bytes}"
-    if p.max_total_bytes >= 0 and m.kind == ArcFile and g.total_bytes + math.max(m.size, 0) > p.max_total_bytes
+    var size = math.max(m.size, 0)
+    if m.kind == ArcHardlink
+        size = hard_link_size(g, m)
+    if p.max_member_bytes >= 0 and size > p.max_member_bytes
+        return "the member is ${size} bytes and the limit is ${p.max_member_bytes}"
+    if p.max_total_bytes >= 0 and size > p.max_total_bytes - g.total_bytes
         return "the members add up to more than ${p.max_total_bytes} bytes"
     ""
 
 // Whether a symbolic link's target leaves the root.  The target is read
-// from the directory the link is in, and a `..` that stays inside the root
-// is allowed; an absolute target and a `..` that climbs out are not.
-fn link_problem(name: Str, target: Str) -> Str
+// from the directory the link is in and resolved through the links this
+// extraction wrote; a `..` that stays inside the root is allowed, and an
+// absolute target, a `..` that climbs out, and a `..` after a name that
+// is not a directory this extraction made are not.
+fn link_problem(g: ArcGuard, name: Str, target: Str) -> Str
     let swapped = str.replace(target, "\\", "/")
     if str.len(swapped) == 0
         return "the link has no target"
@@ -774,23 +869,36 @@ fn link_problem(name: Str, target: Str) -> Str
         return "the link target contains a NUL"
     if str.starts_with(swapped, "/") or str.len(swapped) >= 2 and (str.byte_at(swapped, 1) ?? 0) == ':' and ascii.is_alpha(str.byte_at(swapped, 0) ?? 0)
         return "the link target is absolute"
-    var depth = depth_of(name) - 1
-    for part in str.split(swapped, "/")
-        if part == ".."
-            depth = depth - 1
-            if depth < 0
-                return "the link target leaves the extraction root"
-        else if part != "" and part != "."
-            depth = depth + 1
-    ""
+    match resolve(g, parent_parts(name), swapped)
+        Err(why) => why
+        Ok(_)    => ""
 
-// The link, among those written, that is the member's name or a parent of
-// it, or nothing.
-fn link_above(links: [Str], name: Str) -> Str
-    for link in links
-        if name == link or str.starts_with(name, link + "/")
-            return link
-    ""
+// What stops a hard link: a target that a member name could not be, or
+// one that does not resolve to a file this extraction wrote.
+fn hard_link_problem(g: ArcGuard, target: Str) -> Str
+    let t = name_problem(target)
+    if str.len(t) > 0
+        return "the link target: " + t
+    let (_, why) = hard_link_source(g, target)
+    why
+
+// The size of the file a hard link copies, or 0 when it names none.
+fn hard_link_size(g: ArcGuard, m: ArcMember) -> Int
+    let (source, _) = hard_link_source(g, m.link_target)
+    source.size
+
+// The file a hard link's target resolves to, and the sentence that stops
+// the link, which is empty when the target is a regular file this
+// extraction wrote.  When the sentence is not empty the node is the
+// root's, whose size is 0.
+fn hard_link_source(g: ArcGuard, target: Str) -> (Step, Str)
+    match resolve(g, [], normalise(target))
+        Err(why) => (root_step(), why)
+        Ok(r)    =>
+            let n = node_of(g, r.node)
+            if list.len(r.rest) > 0 or n.kind != NODE_FILE
+                return (root_step(), "the link target is not a file this extraction wrote")
+            (n, "")
 
 // The verdict for a member the rules stop: a refusal, or a skip when the
 // policy lets the extraction carry on.
@@ -799,24 +907,236 @@ fn unwelcome(p: ArcPolicy, why: Str, member: Str) -> ArcVerdict
         return ArcRefuse(why, member)
     ArcSkip(why, member)
 
-// The created directories with a member's parents, and the member itself
-// when it is a directory.
-fn with_dirs(created: [Str], name: Str, include_self: Bool) -> [Str]
-    var out = created[:]
-    let parts = str.split(name, "/")
-    var prefix = ""
-    for part in list.take(parts, list.len(parts) - 1)
-        if prefix == ""
-            prefix = part
-        else
-            prefix = prefix + "/" + part
-        if not list.contains(out, prefix)
-            list.push(out, prefix)
-    if include_self and not list.contains(out, name)
-        list.push(out, name)
-    out
+// The kinds of node the guard records.  The root is node 0, a directory.
+const NODE_DIR = 1
+const NODE_FILE = 2
+const NODE_LINK = 3
 
-fn with_link(links: [Str], name: Str) -> [Str]
-    var out = links[:]
-    list.push(out, name)
-    out
+// The most links one resolution follows, which is Linux's own limit, and
+// the most path segments it reads, the target's and the followed links'
+// together.  A target that needs more is refused.
+const MAX_FOLLOWS = 40
+const MAX_SEGMENTS = 4096
+
+// Where a resolution ended: the deepest node it reached, and the names
+// after it that nothing in this extraction has made.
+struct Resolved
+    node: Int
+    rest: [Str]
+
+// A guard at the given step count, member count and byte total, over
+// the same shared state.
+fn advanced(g: ArcGuard, steps: Int, seen: Int, total: Int) -> ArcGuard
+    ArcGuard { root: g.root, policy: g.policy, children: g.children, folded: g.folded,
+               nodes: g.nodes, history: g.history, head: g.head, steps: steps, seen: seen,
+               total_bytes: total }
+
+// The guard with shared state that reflects its own steps: itself, or,
+// when a newer guard has recorded more, a copy rebuilt from the first
+// `steps` steps of the history.
+fn current(g: ArcGuard) -> ArcGuard
+    if (g.head.get(0) ?? -1) == g.steps
+        return g
+    var fresh = guard(g.root, g.policy)
+    for i in 0..g.steps
+        fresh = advanced(fresh, apply_step(fresh, i, g.history.get(i) ?? root_step()), 0, 0)
+    advanced(fresh, g.steps, g.seen, g.total_bytes)
+
+// Write one step into the shared state and its history; answers the
+// step count after it.
+fn apply_step(g: ArcGuard, at: Int, st: Step) -> Int
+    var history = g.history
+    history.set(at, st)
+    var nodes = g.nodes
+    var node = st
+    match g.nodes.get(st.id)
+        Some(old) =>
+            node = Step { id: st.id, parent: old.parent, part: old.part, kind: st.kind,
+                          target: st.target, size: st.size }
+        None      =>
+            var children = g.children
+            children.set("${st.parent}/${st.part}", st.id)
+    nodes.set(st.id, node)
+    if st.kind == NODE_LINK
+        var folded = g.folded
+        folded.set("${node.parent}/${str.lower(node.part)}", st.id)
+    var head = g.head
+    head.set(0, at + 1)
+    at + 1
+
+// Record a node of a kind under a parent node, making it when it does
+// not exist and changing it when it does.  A directory recorded again
+// is left as it is.  Answers the step count after it.
+fn record(g: ArcGuard, steps: Int, parent: Int, part: Str, kind: Int, target: Str, size: Int) -> Int
+    match g.children.get("${parent}/${part}")
+        Some(id) =>
+            if kind == NODE_DIR and kind_of_node(g, id) == NODE_DIR
+                return steps
+            apply_step(g,
+                steps,
+                Step { id: id, parent: -1, part: part, kind: kind, target: target, size: size })
+        None     =>
+            apply_step(g, steps, Step { id: steps + 1, parent: parent, part: part, kind: kind,
+                                        target: target, size: size })
+
+// Record the directories above a member, and answer the node of its
+// parent directory with the step count after them.
+fn record_parents(g: ArcGuard, steps: Int, parts: [Str]) -> (Int, Int)
+    var node = 0
+    var made = steps
+    for part in parts
+        match g.children.get("${node}/${part}")
+            Some(id) =>
+                node = id
+            None     =>
+                made = apply_step(g, made, Step { id: made + 1, parent: node, part: part, kind: NODE_DIR,
+                                                  target: "", size: 0 })
+                node = made
+    (node, made)
+
+// The root as a node: the directory every path starts from.  It is
+// never stored, so a lookup that finds nothing answers it.
+fn root_step() -> Step
+    Step { id: 0, parent: 0, part: "", kind: NODE_DIR, target: "", size: 0 }
+
+// The node with an id; the root for 0.
+fn node_of(g: ArcGuard, id: Int) -> Step
+    g.nodes.get(id) ?? root_step()
+
+fn kind_of_node(g: ArcGuard, id: Int) -> Int
+    node_of(g, id).kind
+
+// The kind of node a normalised path names, or 0 when the guard has
+// recorded nothing there.
+fn kind_at(g: ArcGuard, name: Str) -> Int
+    var node = 0
+    for part in str.split(name, "/")
+        match g.children.get("${node}/${part}")
+            Some(id) =>
+                node = id
+            None     =>
+                return 0
+    kind_of_node(g, node)
+
+// The sentence that stops a member whose path passes through a link this
+// extraction wrote, or is one, or passes through a file it wrote, or
+// nothing.  A name that differs from such a link's only by case counts,
+// since a file system that folds case makes them one name.
+fn link_on_path(g: ArcGuard, name: Str) -> Str
+    var node = 0
+    var walked = ""
+    for part in str.split(name, "/")
+        if kind_of_node(g, node) == NODE_FILE
+            return "the member lies below the file ${walked}, which this extraction wrote"
+        walked = joined(walked, part)
+        match g.children.get("${node}/${part}")
+            Some(id) =>
+                if kind_of_node(g, id) == NODE_LINK
+                    return "the member lies below the link ${walked}, which this extraction wrote"
+                node = id
+            None     =>
+                if g.folded.has("${node}/${str.lower(part)}")
+                    return "the member's path ${walked} differs only by case from a link this extraction wrote"
+                return ""
+    ""
+
+fn joined(a: Str, b: Str) -> Str
+    if str.len(a) == 0
+        return b
+    a + "/" + b
+
+// The directories above a normalised name.
+fn parent_parts(name: Str) -> [Str]
+    let parts = str.split(name, "/")
+    list.take(parts, list.len(parts) - 1)
+
+// A resolution as a path relative to the root.
+fn spelled(g: ArcGuard, r: Resolved) -> Str
+    var parts: [Str] = []
+    var node = r.node
+    while node > 0
+        let n = node_of(g, node)
+        list.push(parts, n.part)
+        node = n.parent
+    list.reverse(parts)
+    str.join(list.concat(parts, r.rest), "/")
+
+// Resolve a path step by step through what the guard has recorded,
+// starting in the directory `start` names.  The directories of `start`
+// that do not exist yet are the ones the member itself will make, and a
+// `..` may climb out of them.  A name nothing in this extraction has
+// made, or a file, may be followed by more names but not by a `..`: a
+// later member could make it a link, and the `..` would then mean
+// something else.  A link is replaced by its target, read from the
+// link's own directory.  The walk is refused when it leaves the root,
+// passes through more than `MAX_FOLLOWS` links or reads more than
+// `MAX_SEGMENTS` segments.
+fn resolve(g: ArcGuard, start: [Str], target: Str) -> Result<Resolved, Str>
+    var node = 0
+    var fresh: [Str] = []
+    var loose: [Str] = []
+    for part in start
+        if list.len(fresh) > 0
+            list.push(fresh, part)
+            continue
+        match g.children.get("${node}/${part}")
+            Some(id) =>
+                node = id
+            None     =>
+                list.push(fresh, part)
+    var queue = str.split(target, "/")
+    var at = 0
+    var read = 0
+    var follows = 0
+    while at < list.len(queue)
+        let part = queue[at]
+        at = at + 1
+        read = read + 1
+        if read > MAX_SEGMENTS
+            return Err("the link target is longer than ${MAX_SEGMENTS} segments")
+        if part == "" or part == "."
+            continue
+        if part == ".."
+            if list.len(loose) > 0
+                return Err("the link target climbs out of ${loose[list.len(loose) - 1]}, which this extraction has not made a directory")
+            if list.len(fresh) > 0
+                fresh = list.take(fresh, list.len(fresh) - 1)
+                continue
+            if node == 0
+                return Err("the link target leaves the extraction root")
+            node = parent_node(g, node)
+            continue
+        if list.len(fresh) > 0 or list.len(loose) > 0
+            list.push(loose, part)
+            continue
+        match g.children.get("${node}/${part}")
+            None     =>
+                if g.folded.has("${node}/${str.lower(part)}")
+                    return Err("the link target names ${part}, which differs only by case from a link this extraction wrote")
+                list.push(loose, part)
+            Some(id) =>
+                let kind = kind_of_node(g, id)
+                if kind == NODE_LINK
+                    follows = follows + 1
+                    if follows > MAX_FOLLOWS
+                        return Err("the link target passes through more than ${MAX_FOLLOWS} links")
+                    queue = list.concat(str.split(target_of(g, id), "/"), list.drop(queue, at))
+                    at = 0
+                else if kind == NODE_FILE and more_names(queue, at)
+                    list.push(loose, part)
+                else
+                    node = id
+    Ok(Resolved { node: node, rest: list.concat(fresh, loose) })
+
+fn parent_node(g: ArcGuard, id: Int) -> Int
+    node_of(g, id).parent
+
+fn target_of(g: ArcGuard, id: Int) -> Str
+    node_of(g, id).target
+
+// Whether a name other than `.` follows position `at`.
+fn more_names(queue: [Str], at: Int) -> Bool
+    for i in at..list.len(queue)
+        if queue[i] != "" and queue[i] != "."
+            return true
+    false

@@ -301,7 +301,9 @@ fn test_a_hard_link_to_something_not_extracted_is_a_bad_member() [io, fs]
         Ok(b)  =>
             let out = fs.temp_dir()
             match arcread.extract_bytes(b, out, arcguard.permissive())
-                Err(g) => test.assert(arcerr.is_disk_fault(g))
+                Err(g) =>
+                    test.assert(arcerr.is_policy_fault(g))
+                    test.assert(str.contains(g.message(), "not a file this extraction wrote"))
                 Ok(_)  => test.fail("a dangling hard link was written")
         Err(g) => test.fail(g.message())
 

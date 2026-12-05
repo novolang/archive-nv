@@ -28,8 +28,10 @@ same archive** created `a` as a symbolic link pointing at `/etc`, then writing
 `a/b` writes `/etc/b`, and nothing about the name `a/b` says so.
 
 This package's answer is that every destination path is decided by one function
-that performs no input or output, and that remembers what the extraction has
-already created.
+that performs no input or output, and that remembers the tree the extraction has
+built. Every link target is resolved against that tree one step at a time before
+the link is written. `docs/security.md` lists the input the package takes, the
+limits on it, and the assessment it has had.
 
 ## Install
 
@@ -77,12 +79,12 @@ novo test
 | `arcread` | Extraction, and the report it produces. | none, `[fs]`, or the caller's stream plus `[fs]` |
 | `arcwalk` | What goes into an archive, and in what order. | none or `[fs]` |
 | `arcwrite` | Creation. | none, `[fs]`, or the caller's stream plus `[fs]` |
-| `arcpump` | An archive as a stream of members and their bytes: format detection, the outer codec, tar-nv's reader, and a zip kept until its directory can be read. `arclist` and `arcread` are written on it. | none |
+| `arcpump` | An archive as a stream of members and their bytes: format detection, the outer codec, tar-nv's reader, and a zip kept until its directory can be read and then handed out one member at a time. `arclist` and `arcread` are written on it. | none |
 | `arcpack` | The same in the other direction: members and their bytes in, archive bytes out, one member at a time. `arcwrite` is written on it. | none |
 
-159 public items: 10 structs, 6 enums, 143 functions, and one `Error`
-implementation. Of the 143 functions, 13 touch the disk, three take a caller's
-stream (two of the three also touch the disk), and the other 129 perform
+163 public items: 10 structs, 6 enums, 147 functions, and one `Error`
+implementation. Of the 147 functions, 13 touch the disk, three take a caller's
+stream (two of the three also touch the disk), and the other 133 perform
 nothing.
 
 This package adds no format arithmetic of its own. Nothing here opens a socket,
@@ -127,35 +129,48 @@ Because `judge` performs nothing, the whole rule set is
 `tests/arcguard_tests.nv`: a table of names people have actually put in
 archives, asserted with no root on disk and nothing written.
 
-### The four rules about the name
+### The rules about the name
 
-1. **An absolute member name is refused.** Windows drive letters and UNC paths
-   count.
+1. **An absolute member name is refused.** Windows drive letters, UNC paths and
+   backslashes count.
 2. **A `..` segment is refused, not stripped.** Stripping turns
    `../../etc/passwd` into `etc/passwd` and writes a file the archive did not
    describe.
-3. **A name that normalises outside the root is refused**, which catches
-   `a/b/../../../etc/passwd`, a name that a segment-by-segment check reads as
-   safe.
-4. **An empty name, `.`, `..`, and a name containing a NUL are refused.**
+3. **An empty name, `.`, a name containing a NUL, and a segment that ends in a
+   dot or a space are refused.** Windows drops a trailing dot or space, so the
+   name on the disk would differ from the name that was judged.
+4. **Depth and the length of a segment are limited** by the policy: 64 segments
+   and 255 bytes by default.
 
 `arcguard.normalise` collapses separators and `.` segments and deliberately
 leaves `..` alone, because resolving it here is exactly the mistake: `a/../b`
 resolves to `b`, a file the archive did not describe.
 
-### The rule a name cannot carry
+### The rules a name cannot carry
 
-`ArcGuard` is a value that **remembers**: which directories this extraction
-created, and which members it wrote as links. `judge` takes one and answers a
-new one, and a member whose parent this extraction turned into a link is
-`ArcRefuse`, naming the link.
+`ArcGuard` is a value that **remembers the tree this extraction has built**:
+every directory, file and link it wrote. `judge` takes one and answers a new
+one.
 
-That is why this is a guard rather than a predicate, and it is the single
-decision the package is arranged around.
+- **A member whose path passes through a link or a file this extraction wrote
+  is refused**, naming it. A name that differs from such a link's only by case
+  is refused too, since a file system that folds case makes them one name.
+- **A member that would replace a directory this extraction wrote is
+  refused**, whatever it is.
+- **A symbolic link's target is resolved one segment at a time** against the
+  tree. A link met on the way is followed, at most 40 of them. A `..` is taken
+  only after a directory this extraction made or one of the link's own new
+  parent directories, because any other name could still become a link later
+  in the archive. A target that leaves the root is refused.
+- **A hard link's target is resolved the same way and must be a regular file
+  this extraction already wrote.** Its bytes count against the total.
+
+Judging a member costs time in proportion to its own segments and the links it
+meets, so a large archive is judged in time that grows with its length.
 
 `arcguard.name_is_safe` is the textual half on its own, published because a
-caller validating a name before it has an archive wants it. **It cannot see this
-rule**, and its documentation says so.
+caller validating a name before it has an archive wants it. **It cannot see
+these rules**, and its documentation says so.
 
 ### Skip and refuse are different answers
 
@@ -165,17 +180,49 @@ bad member to be fatal. `ArcPolicy` chooses, with `arcguard.with_refuse`.
 
 **The default policy writes no links at all**, which is the safest answer to the
 escape: not creating the mechanism. `arcguard.permissive()` turns links on and
-still refuses an absolute name, a `..` segment, and a link whose target leaves
-the root. Those are not policy; they are what a root means.
+still holds every rule above. Those are not policy; they are what a root means.
 
-`ArcPolicy` also carries limits — the largest member, the largest total, the
-most members — and switches for restoring modes and for overwriting.
+`ArcPolicy` also carries limits and switches for restoring modes and times and
+for overwriting. `arcguard.with_limits` sets the limits; -1 turns one off.
+
+| Limit | `defaults()` | `permissive()` |
+| --- | --- | --- |
+| One member's bytes | 1 GiB | none |
+| All members' bytes, hard-link copies included | 8 GiB | none |
+| Members | 100 000 | none |
+| Segments in a name | 64 | none |
+| Bytes in a segment | 255 | none |
+
+A zip member larger than the member limit is judged by its declared size before
+its data is decoded, and a zip's members are decoded one at a time, so the
+memory a zip takes beyond the archive itself is one member.
+
+### What each policy accepts
+
+The default policy accepts no case that any of GNU tar, bsdtar or Python's
+`tarfile` data filter refuses by default, as their manuals describe them. Where they differ, it takes the
+strictest answer, and in several cases it is stricter than all three.
+
+| Member | GNU tar | bsdtar | Python `data` filter | `defaults()` | `permissive()` |
+| --- | --- | --- | --- | --- | --- |
+| Absolute name, drive letter | strips the prefix | strips the prefix | strips `/`, refuses what is still absolute | refused | refused |
+| A `..` segment | skipped | skipped | refused if it leaves the destination | refused | refused |
+| Backslash, NUL, trailing dot or space | written | written | written | refused | refused |
+| Symbolic link | written | written | written if its target stays inside | not written | written if its target, resolved through the links written so far, stays inside |
+| A member below a link the archive wrote | written through a link whose target is relative and has no `..`; refused through any other | refused | refused if it leaves the destination | no links are written | refused |
+| A member below a link already on the disk | written | refused | refused if it leaves the destination | refused | refused |
+| Hard link | linked, after a leading `/` or `..` is removed | written unless the name has `..` | written if its target stays inside | not written | a copy of a regular file this extraction wrote |
+| Device, FIFO | made | made | refused | refused | refused |
+| Set-user-ID, set-group-ID, sticky | restored when run as root | restored with `-p` | cleared | modes not restored | cleared |
+| A name that differs from a written link only by case | not checked | not checked | not checked | no links are written | refused |
+| A directory replaced by another kind | replaced | replaced | replaced | refused | refused |
 
 ## The rules a user needs
 
 1. **A zip is buffered when it is read, and a tar is not.** A zip's index is
    at the end: there is no way to know what its first entry is called until the
-   whole archive has arrived. `arcfmt.is_streamable` is that fact as a value,
+   whole archive has arrived. Its members are then decoded one at a time, and a
+   zip whose members' data overlap is refused. `arcfmt.is_streamable` is that fact as a value,
    so a caller who cannot afford the memory picks a tar. Writing a zip holds
    one file at a time, because an entry is compressed whole before its header
    can say how long it is.
@@ -246,15 +293,17 @@ effect rows stay `[fs]` and the caller's stream.
 - **Before a member is written, every directory above it is checked with
   `fs.is_symlink`.** The guard knows the links this extraction made. This check
   catches the link that was already on the disk, which no archive and no guard
-  could know about.
-- **A hard link is written as a copy of the member it names**, which must have
-  been extracted before it. `std.fs` has no `link`.
+  could know about. A link's resolved target is checked the same way, so
+  nothing is written or copied through a link on the disk.
+- **A hard link is written as a copy of the regular file it names**, which this
+  extraction must have written before it. `std.fs` has no `link`.
 - **Modes and times are restored with `fs.set_file_mode` and
   `fs.set_file_mtime`** only when the policy asks. A directory's are applied
   once the extraction is over, last created first, so the files written into
   it do not disturb them.
 - **A normal member is written with the default permissions of the process**;
-  the mode the archive carries is applied only by `with_modes`.
+  the mode the archive carries is applied only by `with_modes`, and then
+  without its set-user-ID, set-group-ID and sticky bits.
 
 ## What is not included
 

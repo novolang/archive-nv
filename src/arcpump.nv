@@ -12,6 +12,10 @@
 // its codec and then through the tar reader, and what comes out is
 // handed on before the next chunk is read.  A zip is kept until the end,
 // because its directory is at the end and says where every entry is.
+// Then its members are handed out one at a time: `end_step` decodes one
+// member's data, within the limits the pump was made with, so no more
+// than one member is held decoded at once.  A zip whose members' data
+// overlap is refused before any member is handed out.
 
 use arcerr
 use arcfmt
@@ -90,6 +94,23 @@ pub struct ArcPump
     current: Str
     // The failure, once there is one.
     failure: ?ArcFault
+    // Whether a zip member's data is decoded and handed out.  A pump made
+    // for a listing hands out the members alone.
+    with_data: Bool
+    // The largest zip member whose data is decoded, in bytes, or -1.  A
+    // larger member is handed out with no data, and the extraction's
+    // guard refuses or skips it by the same limit.
+    max_member: Int
+    // The most bytes the decoded zip members may sum to, or -1.
+    max_total: Int
+    // How many bytes of zip member data have been decoded.
+    decoded: Int
+    // The whole zip, once its end has arrived.
+    archive: Bytes
+    // The zip's entries, in the order of its directory.
+    entries: [ZipEntry]
+    // The index of the next zip entry to hand out.
+    next: Int
 
 // A pump at the start of an archive.
 //
@@ -104,8 +125,46 @@ pub struct ArcPump
 //     println("${arcpump.consumed(arcpump.pump(None))}")     // 0
 // ```
 pub fn pump(hint: ?ArcFormat) -> ArcPump
+    made(hint, true, -1, -1)
+
+// A pump that decodes a zip member's data only within a policy's limits.
+//
+// A zip member larger than `max_member_bytes` is handed out with no data,
+// which the policy's guard then refuses or skips; members whose data
+// together would pass `max_total_bytes` stop the pump with
+// `ArcLimitExceeded`.  What an extraction uses, so the memory a zip
+// takes is bounded by the policy before a member is judged.
+//
+// ```novo
+// use arcpump
+// use arcguard
+//
+// fn main() [io]
+//     println("${arcpump.consumed(arcpump.pump_with(None, arcguard.defaults()))}")    // 0
+// ```
+pub fn pump_with(hint: ?ArcFormat, p: ArcPolicy) -> ArcPump
+    made(hint, true, p.max_member_bytes, p.max_total_bytes)
+
+// A pump that hands out a zip's members without decoding their data.
+//
+// What a listing uses.  A zip symbolic link is still decoded, since its
+// data is its target.  A tar's data passes through as it does in any
+// pump, since a tar cannot be read past a member without it.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     println("${arcpump.is_done(arcpump.names_only(None))}")      // false
+// ```
+pub fn names_only(hint: ?ArcFormat) -> ArcPump
+    made(hint, false, -1, -1)
+
+fn made(hint: ?ArcFormat, with_data: Bool, max_member: Int, max_total: Int) -> ArcPump
     ArcPump { stage: 0, head: bytes.zeros(0), hint: hint, format: None, gz: None, zst: None,
-              lz4: None, tar: tarread.reader(), zip: [], consumed: 0, current: "", failure: None }
+              lz4: None, tar: tarread.reader(), zip: [], consumed: 0, current: "", failure: None,
+              with_data: with_data, max_member: max_member, max_total: max_total, decoded: 0,
+              archive: bytes.zeros(0), entries: [], next: 0 }
 
 // Give the pump the next chunk, and take what it revealed.
 //
@@ -144,7 +203,8 @@ pub fn push(p: ArcPump, chunk: Bytes) -> (ArcPump, [ArcEvent])
 // The archive is over: what the last bytes completed, and the verdict.
 //
 // A tar that stops before its two zero blocks is `ArcTruncated`, and so
-// is a codec stream that stops inside a block.  A zip is read now.
+// is a codec stream that stops inside a block.  A zip is read now, every
+// member of it: `end_step` hands them out one at a time instead.
 //
 // ```novo
 // use arcpump
@@ -156,8 +216,36 @@ pub fn push(p: ArcPump, chunk: Bytes) -> (ArcPump, [ArcEvent])
 //         None    => println("complete")
 // ```
 pub fn end(p: ArcPump) -> (ArcPump, [ArcEvent])
+    var q = p
+    var out: [ArcEvent] = []
+    var going = true
+    while going
+        let (next, evs) = end_step(q)
+        q = next
+        list.append(out, evs)
+        going = q.failure == None and q.stage != STAGE_DONE
+    (q, out)
+
+// The archive is over: hand out the next part of what remains.
+//
+// For a tar, everything the last bytes completed and the verdict, in
+// one call.  For a zip, the first call reads the directory and each call
+// hands out one member, so a caller that writes each member before the
+// next call holds one member's data at a time.  Call it until `is_done`
+// or `failure` says the archive is finished.
+//
+// ```novo
+// use arcpump
+//
+// fn main() [io]
+//     let (p, _) = arcpump.end_step(arcpump.pump(None))
+//     println("${arcpump.failure(p) != None}")              // true: no archive at all
+// ```
+pub fn end_step(p: ArcPump) -> (ArcPump, [ArcEvent])
     if p.failure != None or p.stage == STAGE_DONE
         return (p, [])
+    if p.stage == STAGE_ZIP_MEMBERS
+        return zip_next(p)
     var w = open_work(p)
     if w.stage == STAGE_SNIFF
         decide(var w)
@@ -170,11 +258,15 @@ pub fn end(p: ArcPump) -> (ArcPump, [ArcEvent])
             w.head = bytes.zeros(0)
     if w.failure == None and w.stage == STAGE_TAR
         end_tar(var w)
-    else if w.failure == None and w.stage == STAGE_ZIP
-        read_zip(var w)
-    if w.failure == None
-        w.stage = STAGE_DONE
-    (close_work(w), w.events)
+        if w.failure == None
+            w.stage = STAGE_DONE
+    let q = close_work(w)
+    if q.failure == None and q.stage == STAGE_ZIP
+        let o = opened(q)
+        if o.failure != None
+            return (o, [])
+        return zip_next(o)
+    (q, w.events)
 
 // The failure the pump stopped on, or `None`.
 //
@@ -229,6 +321,12 @@ const STAGE_SNIFF = 0
 const STAGE_TAR = 1
 const STAGE_ZIP = 2
 const STAGE_DONE = 3
+const STAGE_ZIP_MEMBERS = 4
+
+// The longest target a zip symbolic link may store.  Its data is read
+// into memory before it is judged, and no file system takes a longer
+// path.
+const LINK_TARGET_LIMIT = 4096
 
 // The work of one call: the pump's registers, writable, and the events
 // being made.
@@ -246,16 +344,21 @@ struct Work
     var current: Str
     var failure: ?ArcFault
     var events: [ArcEvent]
+    with_data: Bool
+    max_member: Int
+    max_total: Int
 
 fn open_work(p: ArcPump) -> Work
     Work { stage: p.stage, head: bytes.clone(p.head), hint: p.hint, format: p.format, gz: p.gz,
            zst: p.zst, lz4: p.lz4, tar: p.tar, zip: p.zip[:], consumed: p.consumed,
-           current: p.current, failure: None, events: [] }
+           current: p.current, failure: None, events: [], with_data: p.with_data,
+           max_member: p.max_member, max_total: p.max_total }
 
 fn close_work(w: Work) -> ArcPump
     ArcPump { stage: w.stage, head: w.head, hint: w.hint, format: w.format, gz: w.gz, zst: w.zst,
               lz4: w.lz4, tar: w.tar, zip: w.zip, consumed: w.consumed, current: w.current,
-              failure: w.failure }
+              failure: w.failure, with_data: w.with_data, max_member: w.max_member,
+              max_total: w.max_total, decoded: 0, archive: bytes.zeros(0), entries: [], next: 0 }
 
 fn fail(var w: Work, f: ArcFault)
     if w.failure == None
@@ -377,54 +480,118 @@ fn end_tar(var w: Work)
 
 // The zip is whole: read its directory and answer every entry in the
 // order the directory lists them.
-fn read_zip(var w: Work)
-    let archive = bytes.concat(w.zip)
-    w.zip = []
+// The pump with a stage, a position among the zip's entries, a count of
+// decoded bytes, a failure and a current member, over the same zip.
+fn moved(p: ArcPump, stage: Int, next: Int, decoded: Int, failure: ?ArcFault,
+         current: Str) -> ArcPump
+    ArcPump { stage: stage, head: p.head, hint: p.hint, format: p.format, gz: p.gz, zst: p.zst,
+              lz4: p.lz4, tar: p.tar, zip: p.zip, consumed: p.consumed, current: current,
+              failure: failure, with_data: p.with_data, max_member: p.max_member,
+              max_total: p.max_total, decoded: decoded, archive: p.archive, entries: p.entries,
+              next: next }
+
+// The zip read whole: its directory parsed and its members' data checked
+// not to overlap, ready to hand out its members.
+fn opened(p: ArcPump) -> ArcPump
+    let archive = bytes.concat(p.zip)
     match zipread.open(archive)
-        Err(e) => fail(var w, zip_fault("", e))
+        Err(e) => moved(p, STAGE_DONE, 0, 0, Some(zip_fault("", e)), "")
         Ok(a)  =>
-            for e in a.entries
-                if w.failure != None
-                    return
-                zip_member(var w, e, archive)
+            let q = ArcPump { stage: STAGE_ZIP_MEMBERS, head: p.head, hint: p.hint, format: p.format,
+                              gz: p.gz, zst: p.zst, lz4: p.lz4, tar: p.tar, zip: [],
+                              consumed: p.consumed, current: "", failure: None,
+                              with_data: p.with_data, max_member: p.max_member,
+                              max_total: p.max_total, decoded: 0, archive: archive,
+                              entries: a.entries, next: 0 }
+            match overlap(a.entries, archive)
+                Some(f) => moved(q, STAGE_DONE, 0, 0, Some(f), "")
+                None    => q
 
-fn zip_member(var w: Work, e: ZipEntry, archive: Bytes)
-    var member = arcmember.of_zip_entry(e)
-    w.current = e.name
-    var body = bytes.zeros(0)
-    if arcmember.has_data(member) or arcmember.kind_of(member) == ArcSymlink
-        match zip_data(e, archive)
-            Ok(data) =>
-                body = bytes.clone(data)
-            Err(f)   =>
-                fail(var w, f)
-                return
-    if arcmember.kind_of(member) == ArcSymlink
-        member = ArcMember { name: member.name, kind: ArcSymlink, size: 0, packed_size: member.packed_size,
-                             mode: member.mode, mtime: member.mtime, link_target: bytes.to_str(body),
-                             raw_kind: member.raw_kind }
-        list.push(w.events, ArcMemberStart(member))
-        list.push(w.events, ArcMemberEnd)
-        return
-    list.push(w.events, ArcMemberStart(member))
-    if bytes.len(body) > 0
-        list.push(w.events, ArcMemberData(body))
-    list.push(w.events, ArcMemberEnd)
+// The fault for a zip in which two members' data overlap, or for an entry
+// whose local header cannot be read, or nothing.  Each member's data is a
+// span of the archive from its local header to the end of its data; the
+// spans, in order of where they start, must not overlap.
+fn overlap(entries: [ZipEntry], archive: Bytes) -> ?ArcFault
+    var spans: [(Int, Int, Str)] = []
+    for e in entries
+        match located(e, archive)
+            Ok((_, stop)) => list.push(spans, (e.local_offset, stop, e.name))
+            Err(f)        =>
+                return Some(f)
+    list.sort_by(spans, sp => sp.0)
+    var reached = 0
+    for (start, stop, name) in spans
+        if start < reached
+            return Some(ArcMemberRefused(name, "the member's data overlaps the data of another member"))
+        reached = math.max(reached, stop)
+    None
 
-// The decoded bytes of one entry of an archive held whole.
-fn zip_data(e: ZipEntry, archive: Bytes) -> Result<Bytes, ArcFault>
+// Where a zip entry's data lies in the archive, from the start of its
+// data to its end, checked against the archive's length.
+fn located(e: ZipEntry, archive: Bytes) -> Result<(Int, Int), ArcFault>
     let n = bytes.len(archive)
-    if e.local_offset + 30 > n
+    if e.local_offset < 0 or e.local_offset > n - 30
         return Err(ArcCorrupt(e.name, e.local_offset))
     match zipread.parse_local(bytes.slice(archive, e.local_offset, e.local_offset + 30), e.local_offset)
         Err(x)    => Err(zip_fault(e.name, x))
         Ok(local) =>
             let r = zipread.data_range(e, local)
-            if r.start + r.length > n
+            if r.start < e.local_offset or r.length < 0 or r.length > n - r.start
                 return Err(ArcTruncated(e.name))
-            match zipread.decode_entry(e, bytes.slice(archive, r.start, r.start + r.length))
-                Ok(data) => Ok(data)
-                Err(x)   => Err(zip_fault(e.name, x))
+            Ok((r.start, r.start + r.length))
+
+// Hand out the next zip member, its data decoded when the pump was asked
+// for data and the member fits its limits.
+fn zip_next(p: ArcPump) -> (ArcPump, [ArcEvent])
+    let i = p.next
+    if i >= list.len(p.entries)
+        return (moved(p, STAGE_DONE, i, p.decoded, None, p.current), [])
+    let e = p.entries[i]
+    let (events, decoded, fault) = zip_member(p, e)
+    var stage = p.stage
+    if fault != None or i + 1 >= list.len(p.entries)
+        stage = STAGE_DONE
+    (moved(p, stage, i + 1, decoded, fault, e.name), events)
+
+// One zip member's events, the decoded total after it, and the fault that
+// stops the pump, if any.
+fn zip_member(p: ArcPump, e: ZipEntry) -> ([ArcEvent], Int, ?ArcFault)
+    let member = arcmember.of_zip_entry(e)
+    let size = e.uncompressed_size
+    let bare = [ArcMemberStart(member), ArcMemberEnd]
+    if arcmember.kind_of(member) == ArcSymlink
+        if size > LINK_TARGET_LIMIT
+            return ([], p.decoded, Some(ArcLimitExceeded("link target bytes", LINK_TARGET_LIMIT, size)))
+        match zip_data(e, p.archive)
+            Err(f)   =>
+                return ([], p.decoded, Some(f))
+            Ok(body) =>
+                let link = ArcMember { name: member.name, kind: ArcSymlink, size: 0,
+                                       packed_size: member.packed_size, mode: member.mode,
+                                       mtime: member.mtime, link_target: bytes.to_str(body),
+                                       raw_kind: member.raw_kind }
+                return ([ArcMemberStart(link), ArcMemberEnd], p.decoded, None)
+    if not arcmember.has_data(member) or not p.with_data
+        return (bare, p.decoded, None)
+    if p.max_member >= 0 and size > p.max_member
+        return (bare, p.decoded, None)
+    if p.max_total >= 0 and size > p.max_total - p.decoded
+        let found = p.decoded + math.min(size, p.max_total - p.decoded + 1)
+        return ([], p.decoded, Some(ArcLimitExceeded("max_total_bytes", p.max_total, found)))
+    match zip_data(e, p.archive)
+        Err(f)   => ([], p.decoded, Some(f))
+        Ok(data) =>
+            var events: [ArcEvent] = [ArcMemberStart(member)]
+            if bytes.len(data) > 0
+                list.push(events, ArcMemberData(bytes.clone(data)))
+            list.push(events, ArcMemberEnd)
+            (events, p.decoded + bytes.len(data), None)
+
+fn zip_data(e: ZipEntry, archive: Bytes) -> Result<Bytes, ArcFault>
+    let (start, stop) = located(e, archive)!
+    match zipread.decode_entry(e, bytes.slice(archive, start, stop))
+        Ok(data) => Ok(data)
+        Err(x)   => Err(zip_fault(e.name, x))
 
 // The bytes of one named member of a zip held whole, or `None` when it has
 // none by that name.

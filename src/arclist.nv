@@ -67,12 +67,12 @@ pub fn list_file(path: Str) -> Result<ArcListing, arcerr.ArcFault> [fs]
     let size = fs.size(path) ?? 0
     let hint = arcfmt.of_extension(path)
     if size == 0
-        let (p, found) = drive(arcpump.pump(hint), bytes.zeros(0))
+        let (p, found) = drive(arcpump.names_only(hint), bytes.zeros(0))
         return listing_of(p, found, 0)
     match fs.mmap_readonly(path)
         None    => Err(ArcDiskFailed(path))
         Some(h) =>
-            let (p, found) = drive(arcpump.pump(hint), fs.mmap_bytes(h))
+            let (p, found) = drive(arcpump.names_only(hint), fs.mmap_bytes(h))
             let result = listing_of(p, found, size)
             fs.munmap(h)
             result
@@ -92,7 +92,7 @@ pub fn list_file(path: Str) -> Result<ArcListing, arcerr.ArcFault> [fs]
 //         Ok(l)  => println("${arclist.count(l)}")
 // ```
 pub fn list_bytes(src: Bytes) -> Result<ArcListing, arcerr.ArcFault> []
-    let (p, found) = drive(arcpump.pump(None), src)
+    let (p, found) = drive(arcpump.names_only(None), src)
     listing_of(p, found, bytes.len(src))
 
 // List an archive arriving from a caller's stream.
@@ -124,7 +124,7 @@ pub fn list_bytes(src: Bytes) -> Result<ArcListing, arcerr.ArcFault> []
 //         Err(f) => println(f.message())
 // ```
 pub fn list_from<S: Read[e]>(src: S) -> Result<ArcListing, arcerr.ArcFault> [e]
-    var p = arcpump.pump(None)
+    var p = arcpump.names_only(None)
     var found: [ArcMember] = []
     var reading = true
     while reading

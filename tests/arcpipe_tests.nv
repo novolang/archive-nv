@@ -539,3 +539,51 @@ fn test_one_zip_member_is_found_by_its_normalised_name_and_the_last_wins() [io]
     match arcpump.zip_member_bytes(bytes.from_str("not a zip"), "x")
         Err(ArcNotAnArchive(_)) => test.assert(true)
         _                       => test.fail("text held a zip member")
+
+// The events of one zip read through a pump, a step at a time.
+fn stepped(p: ArcPump, archive: Bytes) -> ([ArcEvent], ArcPump)
+    let (fed, first) = arcpump.push(p, archive)
+    var events = first[:]
+    var q = fed
+    var calls = 0
+    while arcpump.failure(q) == None and not arcpump.is_done(q)
+        let (next, evs) = arcpump.end_step(q)
+        q = next
+        list.append(events, evs)
+        calls = calls + 1
+    test.assert(calls >= 2)
+    (events, q)
+
+fn data_bytes(events: [ArcEvent]) -> Int
+    var n = 0
+    for e in events
+        if let ArcMemberData(chunk) = e
+            n = n + bytes.len(chunk)
+    n
+
+@test
+fn test_a_zip_is_handed_out_one_member_per_step() [io]
+    let ms = [arcmember.file("a", 10), arcmember.file("b", 100), arcmember.file("c", 10)]
+    let zip = arcwrite.build(fmt(ArcZip, ArcStore),
+        ms,
+        [bytes.zeros(10), bytes.zeros(100), bytes.zeros(10)],
+        arcwrite.options())
+    match zip
+        Err(f) => test.fail(f.message())
+        Ok(z)  =>
+            test.case("end_step hands out every member and its data")
+            let (all, done) = stepped(arcpump.pump(None), z)
+            test.assert(arcpump.is_done(done))
+            test.assert(data_bytes(all) == 120)
+            test.case("pump_with leaves a member over the member limit without data")
+            let p = arcguard.with_limits(arcguard.defaults(), 50, -1, -1, -1)
+            let (bounded, _) = stepped(arcpump.pump_with(None, p), z)
+            test.assert(data_bytes(bounded) == 20)
+            test.case("and stops when the members together pass the total")
+            let t = arcguard.with_limits(arcguard.defaults(), -1, 100, -1, -1)
+            let (_, over) = stepped(arcpump.pump_with(None, t), z)
+            test.assert(arcpump.failure(over) != None)
+            test.case("names_only hands out the members with no data")
+            let (names, _) = stepped(arcpump.names_only(None), z)
+            test.assert(data_bytes(names) == 0)
+            test.assert(list.len(names) == 6)
