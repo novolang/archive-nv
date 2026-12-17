@@ -88,6 +88,13 @@ pub struct ArcPump
     tar: TarReader
     // The chunks of a zip, kept until its directory can be read.
     zip: [Bytes]
+    // Input of an outer codec that has not been decoded yet: the chunks
+    // from `pending_from` on, the first of them from `pending_at` on.  A
+    // call decodes only so much before it hands the events over, so what
+    // remains waits here for the next call.
+    pending: [Bytes]
+    pending_from: Int
+    pending_at: Int
     // How many bytes have been pushed.
     consumed: Int
     // The name of the member last started, for the faults that name one.
@@ -148,8 +155,8 @@ pub fn pump_with(hint: ?ArcFormat, p: ArcPolicy) -> ArcPump
 // A pump that hands out a zip's members without decoding their data.
 //
 // What a listing uses.  A zip symbolic link is still decoded, since its
-// data is its target.  A tar's data passes through as it does in any
-// pump, since a tar cannot be read past a member without it.
+// data is its target.  A tar's data is read, since a tar cannot be passed
+// without it, but it is not handed out.
 //
 // ```novo
 // use arcpump
@@ -162,7 +169,8 @@ pub fn names_only(hint: ?ArcFormat) -> ArcPump
 
 fn made(hint: ?ArcFormat, with_data: Bool, max_member: Int, max_total: Int) -> ArcPump
     ArcPump { stage: 0, head: bytes.zeros(0), hint: hint, format: None, gz: None, zst: None,
-              lz4: None, tar: tarread.reader(), zip: [], consumed: 0, current: "", failure: None,
+              lz4: None, tar: tarread.reader(), zip: [], pending: [], pending_from: 0, pending_at: 0,
+              consumed: 0, current: "", failure: None,
               with_data: with_data, max_member: max_member, max_total: max_total, decoded: 0,
               archive: bytes.zeros(0), entries: [], next: 0 }
 
@@ -170,6 +178,12 @@ fn made(hint: ?ArcFormat, with_data: Bool, max_member: Int, max_total: Int) -> A
 //
 // The events produced before a failure are returned with it.  An empty
 // chunk reveals nothing.
+//
+// Under a gzip, Zstandard or LZ4 layer a call decodes at most about
+// 16 MiB of tar and keeps the rest of its input, so the events it returns
+// are bounded however well the input compresses.  The rest is decoded by
+// the next calls and by `end_step`, which a caller calls until `is_done`
+// or `failure` answers.
 //
 // ```novo
 // use arcpump
@@ -257,6 +271,9 @@ pub fn end_step(p: ArcPump) -> (ArcPump, [ArcEvent])
             list.push(w.zip, w.head)
             w.head = bytes.zeros(0)
     if w.failure == None and w.stage == STAGE_TAR
+        drain_outer(var w)
+        if w.failure == None and list.len(w.pending) > 0
+            return (close_work(w), w.events)
         end_tar(var w)
         if w.failure == None
             w.stage = STAGE_DONE
@@ -305,6 +322,7 @@ pub fn is_done(p: ArcPump) -> Bool
     if p.failure != None
         return false
     p.stage == STAGE_DONE or p.stage == STAGE_TAR and tarread.is_done(p.tar)
+                             and list.len(p.pending) == 0
 
 // How many bytes of the archive have been pushed.
 //
@@ -328,6 +346,16 @@ const STAGE_ZIP_MEMBERS = 4
 // path.
 const LINK_TARGET_LIMIT = 4096
 
+// How much of an outer codec's input is decoded at a time, in bytes.  The
+// slice is the size at which the codec's largest ratio, 1032 for gzip,
+// 255 for LZ4 and 32768 for Zstandard, makes 64 MiB at most.
+const OUTER_SLICE = 65536
+const OUTER_SLICE_ZSTD = 2048
+
+// How many bytes of tar one call decodes before it hands over the events,
+// not counting the last slice.
+const OUTER_BUDGET = 16777216
+
 // The work of one call: the pump's registers, writable, and the events
 // being made.
 struct Work
@@ -340,6 +368,9 @@ struct Work
     var lz4: ?Lz4Reader
     var tar: TarReader
     var zip: [Bytes]
+    var pending: [Bytes]
+    var pending_from: Int
+    var pending_at: Int
     var consumed: Int
     var current: Str
     var failure: ?ArcFault
@@ -350,13 +381,15 @@ struct Work
 
 fn open_work(p: ArcPump) -> Work
     Work { stage: p.stage, head: bytes.clone(p.head), hint: p.hint, format: p.format, gz: p.gz,
-           zst: p.zst, lz4: p.lz4, tar: p.tar, zip: p.zip[:], consumed: p.consumed,
+           zst: p.zst, lz4: p.lz4, tar: p.tar, zip: p.zip[:], pending: p.pending[:], pending_from: p.pending_from,
+           pending_at: p.pending_at, consumed: p.consumed,
            current: p.current, failure: None, events: [], with_data: p.with_data,
            max_member: p.max_member, max_total: p.max_total }
 
 fn close_work(w: Work) -> ArcPump
     ArcPump { stage: w.stage, head: w.head, hint: w.hint, format: w.format, gz: w.gz, zst: w.zst,
-              lz4: w.lz4, tar: w.tar, zip: w.zip, consumed: w.consumed, current: w.current,
+              lz4: w.lz4, tar: w.tar, zip: w.zip, pending: w.pending, pending_from: w.pending_from,
+              pending_at: w.pending_at, consumed: w.consumed, current: w.current,
               failure: w.failure, with_data: w.with_data, max_member: w.max_member,
               max_total: w.max_total, decoded: 0, archive: bytes.zeros(0), entries: [], next: 0 }
 
@@ -387,15 +420,70 @@ fn decide(var w: Work)
                         ArcGzip =>
                             w.gz = Some(inflate.inflater(GzipWrapped))
                         ArcZstd =>
-                            w.zst = Some(zstddec.decoder())
+                            w.zst = Some(zstddec.with_limit(zstddec.decoder(), -1))
                         ArcLz4  =>
                             w.lz4 = Some(lz4read.reader())
                         _       => 0
 
 // Undo the outer codec on a chunk and hand the result to the tar reader.
+//
+// A tar with no outer codec passes through whole.  Under a codec the
+// input is queued and decoded by `drain_outer`, a small piece at a time:
+// one call of a decoder may answer a thousand times the bytes it was
+// given, and the events a call returns are all held until the caller has
+// judged them.
 fn feed_tar(var w: Work, chunk: Bytes)
-    let plain = decode_outer(var w, chunk)
-    feed_plain(var w, plain)
+    if not has_outer(w)
+        feed_plain(var w, decode_outer(var w, chunk))
+        return
+    list.push(w.pending, bytes.clone(chunk))
+    drain_outer(var w)
+
+// Whether the tar is inside a gzip, Zstandard or LZ4 stream.
+fn has_outer(w: Work) -> Bool
+    match w.gz
+        Some(_) => return true
+        None    => 0
+    match w.zst
+        Some(_) => return true
+        None    => 0
+    match w.lz4
+        Some(_) => return true
+        None    => 0
+    false
+
+// The size of the slice the tar's outer codec is fed.
+fn slice_of(w: Work) -> Int
+    match w.zst
+        Some(_) => OUTER_SLICE_ZSTD
+        None    => OUTER_SLICE
+
+// Decode the queued input of the outer codec, a slice at a time, until it
+// is all decoded or `OUTER_BUDGET` bytes of tar have been made, and hand
+// them to the tar reader.  What is left stays queued for the next call.
+// So a call returns events for at most the budget plus what one slice can
+// make, which is 64 MiB for gzip and Zstandard and 16 MiB for LZ4.
+fn drain_outer(var w: Work)
+    var made = 0
+    while w.pending_from < list.len(w.pending) and w.failure == None and made < OUTER_BUDGET
+        let front = w.pending[w.pending_from]
+        let n = bytes.len(front)
+        var stop = w.pending_at + slice_of(w)
+        if stop > n
+            stop = n
+        let piece = bytes.slice(front, w.pending_at, stop)
+        if stop >= n
+            w.pending_from = w.pending_from + 1
+            w.pending_at = 0
+        else
+            w.pending_at = stop
+        let plain = decode_outer(var w, piece)
+        made = made + bytes.len(plain)
+        feed_plain(var w, plain)
+    if w.pending_from >= list.len(w.pending) or w.failure != None
+        w.pending = []
+        w.pending_from = 0
+        w.pending_at = 0
 
 // The bytes a chunk becomes once the outer codec has been undone.
 fn decode_outer(var w: Work, chunk: Bytes) -> Bytes
@@ -447,7 +535,9 @@ fn take_tar_events(var w: Work, events: [TarEvent])
                 let member = arcmember.of_tar_entry(entry)
                 w.current = arcmember.name_of(member)
                 list.push(w.events, ArcMemberStart(member))
-            TarDataSeen(c)       => list.push(w.events, ArcMemberData(bytes.clone(c)))
+            TarDataSeen(c)       =>
+                if w.with_data
+                    list.push(w.events, ArcMemberData(bytes.clone(c)))
             TarEntryDone         => list.push(w.events, ArcMemberEnd)
             TarArchiveDone       => 0
 
@@ -485,7 +575,8 @@ fn end_tar(var w: Work)
 fn moved(p: ArcPump, stage: Int, next: Int, decoded: Int, failure: ?ArcFault,
          current: Str) -> ArcPump
     ArcPump { stage: stage, head: p.head, hint: p.hint, format: p.format, gz: p.gz, zst: p.zst,
-              lz4: p.lz4, tar: p.tar, zip: p.zip, consumed: p.consumed, current: current,
+              lz4: p.lz4, tar: p.tar, zip: p.zip, pending: p.pending, pending_from: p.pending_from,
+              pending_at: p.pending_at, consumed: p.consumed, current: current,
               failure: failure, with_data: p.with_data, max_member: p.max_member,
               max_total: p.max_total, decoded: decoded, archive: p.archive, entries: p.entries,
               next: next }
@@ -499,7 +590,7 @@ fn opened(p: ArcPump) -> ArcPump
         Ok(a)  =>
             let q = ArcPump { stage: STAGE_ZIP_MEMBERS, head: p.head, hint: p.hint, format: p.format,
                               gz: p.gz, zst: p.zst, lz4: p.lz4, tar: p.tar, zip: [],
-                              consumed: p.consumed, current: "", failure: None,
+                              pending: [], pending_from: 0, pending_at: 0, consumed: p.consumed, current: "", failure: None,
                               with_data: p.with_data, max_member: p.max_member,
                               max_total: p.max_total, decoded: 0, archive: archive,
                               entries: a.entries, next: 0 }

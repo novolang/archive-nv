@@ -52,7 +52,7 @@ zip-nv   = "^0.1.0"
 # that cannot open a `.tar.zst` somebody sends it is a program that
 # fails at the worst moment.
 flate-nv = "^0.1.1"
-zstd-nv  = "^0.1.2"
+zstd-nv  = "^0.2.0"
 lz4-nv   = "^0.1.0"
 
 # NOT brotli-nv: it is still an interface release on the registry.

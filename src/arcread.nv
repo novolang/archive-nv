@@ -605,6 +605,31 @@ fn restore_directories(var a: Applier) [fs]
         restore(a.guard, f.path, f.mode, f.mtime)
         i = i - 1
 
+// The member `find_member` is looking for: the name wanted, whether the
+// member being read is it, its bytes so far, and the bytes once it ends.
+struct Scan
+    want: Str
+    var capturing: Bool
+    var parts: [Bytes]
+    var found: ?Bytes
+
+// Take what events say about the wanted member.
+fn scanned(var s: Scan, events: [ArcEvent])
+    for ev in events
+        if s.found != None
+            return
+        match ev
+            ArcMemberStart(m) =>
+                s.capturing = arcmember.kind_of(m) == ArcFile and arcguard.normalise(m.name) == s.want
+                s.parts = []
+            ArcMemberData(c)  =>
+                if s.capturing
+                    list.push(s.parts, bytes.clone(c))
+            ArcMemberEnd      =>
+                if s.capturing
+                    s.found = Some(bytes.concat(s.parts))
+                    s.capturing = false
+
 // Find one member's bytes in an archive held whole.
 fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcFault>
     let head = bytes.slice(src, 0, math.min(bytes.len(src), arcfmt.magic_length()))
@@ -615,8 +640,7 @@ fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcF
         None    => 0
     let want = arcguard.normalise(member)
     var p = arcpump.pump(hint)
-    var capturing = false
-    var parts: [Bytes] = []
+    var scan = Scan { want: want, capturing: false, parts: [], found: None }
     let n = bytes.len(src)
     var at = 0
     while at < n and arcpump.failure(p) == None
@@ -625,30 +649,19 @@ fn find_member(src: Bytes, hint: ?ArcFormat, member: Str) -> Result<?Bytes, ArcF
             stop = n
         let (next, evs) = arcpump.push(p, bytes.slice(src, at, stop))
         p = next
-        for ev in evs
-            match ev
-                ArcMemberStart(m) =>
-                    capturing = arcmember.kind_of(m) == ArcFile and arcguard.normalise(m.name) == want
-                    parts = []
-                ArcMemberData(c)  =>
-                    if capturing
-                        list.push(parts, bytes.clone(c))
-                ArcMemberEnd      =>
-                    if capturing
-                        return Ok(Some(bytes.concat(parts)))
+        scanned(var scan, evs)
+        if scan.found != None
+            return Ok(scan.found)
         at = stop
-    let (done, evs) = arcpump.end(p)
-    for ev in evs
-        match ev
-            ArcMemberStart(m) =>
-                capturing = arcmember.kind_of(m) == ArcFile and arcguard.normalise(m.name) == want
-                parts = []
-            ArcMemberData(c)  =>
-                if capturing
-                    list.push(parts, bytes.clone(c))
-            ArcMemberEnd      =>
-                if capturing
-                    return Ok(Some(bytes.concat(parts)))
+    var going = arcpump.failure(p) == None
+    while going
+        let (next, evs) = arcpump.end_step(p)
+        p = next
+        scanned(var scan, evs)
+        if scan.found != None
+            return Ok(scan.found)
+        going = arcpump.failure(p) == None and not arcpump.is_done(p)
+    let done = p
     match arcpump.failure(done)
         Some(f) => Err(f)
         None    => Ok(None)

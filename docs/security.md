@@ -10,7 +10,7 @@ assessment the package has had.
 | Entry | Sender | Limits | At the limit | Reach |
 | --- | --- | --- | --- | --- |
 | `arcread.extract_file`, `extract_file_with`, `extract_bytes`, `extract_from`: a tar, tar.gz, tar.zst, tar.lz4 or zip | The author of the archive: a download, an upload to a service, a file the user opens | The policy's limits: one member's bytes, all members' bytes with hard-link copies counted, members, segments in a name, bytes in a segment.  `defaults()` sets 1 GiB, 8 GiB, 100 000, 64 and 255; `permissive()` sets none.  A symbolic link's resolution follows at most 40 links and 4096 segments.  A zip link target is at most 4096 bytes.  tar-nv's reader limits apply to every tar: an extended header 1 MiB, 1024 records, a path 65536 bytes. | `ArcLimitExceeded` naming the limit, or `ArcMemberRefused` with the reason; a skipping policy skips the member and the report names it.  The extraction stops at a refusal and leaves what it wrote. | Files, directories and, when the policy allows, links under the root the caller names, and nothing outside it.  `[fs]` and the caller's stream. |
-| `arclist.list_file`, `list_bytes`, `list_from` | As above | A zip member's data is not decoded, apart from a link target.  A tar's data passes through the reader without being held. | An archive fault | Reads only. |
+| `arclist.list_file`, `list_bytes`, `list_from` | As above | A zip member's data is not decoded, apart from a link target.  A tar's data is decoded and read, not held or handed out. | An archive fault | Reads only. |
 | `arcread.read_member`, `read_member_bytes` | As above | The member's own declared size decides what is decoded. | An archive fault | Reads only. |
 | `arcguard.judge`: one member's name, kind and link target | As above | Time grows with the member's own segments and the links its target meets, not with the members before it. | `ArcRefuse` or `ArcSkip` | None: performs nothing. |
 
@@ -41,6 +41,19 @@ member is handed out, the members' data spans are checked not to overlap.
 Then one member is decoded at a time, a member over the member limit is
 judged by its declared size without being decoded, and the decoded total
 is checked before each member.
+
+A tar inside a gzip, Zstandard or LZ4 stream is decoded a slice of the
+input at a time: 64 KiB for gzip and LZ4, 2 KiB for Zstandard, which is
+the size at which the codec's largest ratio makes 64 MiB at most.  A call
+of the pump stops decoding once it has made 16 MiB of tar and keeps the
+rest of its input for the next call, so the events one call returns, which
+the caller holds until it has judged them, are bounded however well the
+input compresses.  The extraction judges a member at its header, before
+the next call decodes any of its data.  The decoder is given no output
+limit of its own: the policy's limits on members and on the total decide
+what is written.  A policy that skips members instead of refusing them
+still decodes the data of the members it skips, so the time a skipped
+member costs follows its decoded size.
 
 ## Assessment
 

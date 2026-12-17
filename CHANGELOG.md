@@ -34,21 +34,34 @@ because the fields of `ArcGuard` and `ArcPump` changed.
   its declared size without being decoded, and the decoded total is
   checked before each member.  A listing decodes no member's data except
   a link target, which may be at most 4096 bytes.
+- A tar inside a gzip, Zstandard or LZ4 stream is decoded a slice of its
+  input at a time, and a call of the pump returns at most about 16 MiB of
+  tar; the rest of the input waits for the next call or for `end_step`.
+  Before, one call decoded all the input it was given, and 99 KB of
+  `.tar.zst` held 9.4 GB in memory before the guard refused the member
+  it declared.  The Zstandard decoder is set to no limit of its own, so
+  the 1 GiB default of zstd-nv 0.2.0 does not refuse a larger archive the
+  policy allows.
 
 ### Added
 
 - `arcguard.link_destination`, where a link resolves to under a guard.
 - `arcpump.pump_with`, a pump bounded by a policy's limits;
   `arcpump.names_only`, a pump for a listing; and `arcpump.end_step`,
-  which hands out a zip's members one call at a time.
+  which hands out the members of a zip, and the rest of a tar's decoded
+  input, one call at a time.
 - `docs/security.md`.
 
 ### Changed
 
+- `arcpump.names_only` no longer hands out a tar's member data.  A listing
+  never used it.
 - The guard keeps the tree in maps, so judging a member no longer takes
   time that grows with the members before it.
 - tar-nv is taken at 0.1.2 or newer, the release that checks every
   number it takes from an archive.
+- zstd-nv is taken at 0.2.0 or newer, the release that bounds what a
+  frame may declare and a skippable frame may hold.
 
 ## 0.1.2 — 2026-11-30
 
