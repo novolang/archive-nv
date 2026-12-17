@@ -32,6 +32,10 @@ repository  = "https://github.com/novolang/archive-nv"
 maintainers = ["novo-lang"]
 novo        = ">= 0.26.3"
 
+# Code for a host and never for a device: the package allocates lists
+# and strings on every call.
+host_only   = true
+
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
 

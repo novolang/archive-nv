@@ -7,6 +7,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
 ## 0.2.0 — 2026-12-05
 
+The manifest says `host_only = true`: the package allocates lists and strings on every call, so a project at the embedded tier that holds it is refused with one error (E4011) in place of the findings of the tier check on each function.  Nothing in the code changes.
+
 The minor number moves because `arcguard.judge` now refuses some archives
 0.1.2 extracted (a hard link that comes before the file it names, a link
 target that climbs out of a name the archive has not made yet), and
