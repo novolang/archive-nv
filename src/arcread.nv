@@ -505,7 +505,6 @@ fn place(var a: Applier, m: ArcMember, path: Str, resolved: Str) [fs]
             a.fault = Some(ArcDiskFailed(path))
             return
     else if not fs.copy(a.root + "/" + resolved, path)
-        // cov: skip — the source was checked to be a regular file just above; the copy fails only when the disk does
         a.fault = Some(ArcDiskFailed(path))
         return
     list.push(a.written, path)
